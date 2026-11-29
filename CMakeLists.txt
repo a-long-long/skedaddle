@@ -799,6 +799,10 @@ sk_link_tool(skedaddle_history_selftest skedaddle_search)
 # fit_bbox、车标像素。★ 必须链 render（paint_nav_car 在 navdraw.c）。
 add_executable(skedaddle_mapview_selftest tools/mapview_selftest.c)
 sk_link_tool(skedaddle_mapview_selftest skedaddle_map skedaddle_route skedaddle_search skedaddle_render skedaddle_ui)
+# 方向性预取 bbox：无方向时与旧对称边距一致；朝北/东/南/西时前方边距
+# 必须是反方向的 2 倍（ahead=1.0, behind=0.25, side=0.5）；全球视野不溢出。
+add_executable(skedaddle_prefetch_selftest tools/prefetch_selftest.c)
+sk_link_tool(skedaddle_prefetch_selftest skedaddle_map)
 add_executable(skedaddle_alts_selftest tools/alts_selftest.c tools/tool_common.c)
 sk_link_tool(skedaddle_alts_selftest skedaddle_map skedaddle_route skedaddle_search skedaddle_render skedaddle_ui)
 

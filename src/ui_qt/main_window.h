@@ -250,6 +250,7 @@ private:
     int           m_step_count = -1;     /* 步骤面板增量刷新哨兵 */
     DownloadDialog *m_dlDlg = nullptr;    /* 下载地图对话框（懒创建） */
     bool          m_covPrompted = false; /* 区域外提示是否已弹过（回到有图才复位）*/
+    QString       m_covPromptedLeaf;     /* 上次提示时建议下载的叶子（换区域可再提示） */
 
 #ifdef HAVE_QT_POSITIONING
     SkSatelliteSource *m_satSource = nullptr;   /* 真实卫星源（平台定位后端；本机无 Positioning 时为 nullptr） */

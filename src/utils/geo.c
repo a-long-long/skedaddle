@@ -30,6 +30,17 @@ double sk_fast_dist_m(int32_t lat1_e7, int32_t lon1_e7, int32_t lat2_e7, int32_t
     return sqrt(dx * dx + dy * dy);
 }
 
+double sk_bearing_deg(double lat1, double lon1, double lat2, double lon2)
+{
+    double p1 = lat1 * M_PI / 180.0;
+    double p2 = lat2 * M_PI / 180.0;
+    double dl = (lon2 - lon1) * M_PI / 180.0;
+    double y = sin(dl) * cos(p2);
+    double x = cos(p1) * sin(p2) - sin(p1) * cos(p2) * cos(dl);
+    double d = atan2(y, x) * 180.0 / M_PI;
+    return d < 0.0 ? d + 360.0 : d;
+}
+
 void sk_mercator(double lat, double lon, double *wx, double *wy)
 {
     double x = (lon + 180.0) / 360.0;

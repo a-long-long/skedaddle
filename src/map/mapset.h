@@ -138,6 +138,29 @@ int  mapset_free(MapSet *ms);
  * 实时进度见 mapset_dmap_progress / 渲染端的"解码中 NN%"占位。 */
 void mapset_set_view(MapSet *ms, const int32_t vb[4]);
 
+/* ---- 方向性预取（2026-11-29）----
+ * 在 vb 基础上按移动方向做**非对称**扩展：前方多读、后方少读，侧向保底。
+ * 三个比例都相对"视口高度"（纬向跨度）折算成地面距离：
+ *   ahead  前方（沿 dir_deg）额外扩展的屏数
+ *   behind 后方（逆 dir_deg）扩展的屏数
+ *   side   侧向（垂直 dir_deg）扩展的屏数
+ * dir_deg < 0 或 ahead<=0 时退化为旧的对称边距（side 同时用于经纬两轴）。
+ * 只影响"哪些省/瓦片被提前打开"，不改变渲染裁剪口径。 */
+typedef struct {
+    double dir_deg;   /* 0=北，顺时针；<0 = 无有效方向 */
+    double ahead;
+    double behind;
+    double side;
+} MapPrefetch;
+
+void mapset_set_view_prefetch(MapSet *ms, const int32_t vb[4],
+                              const MapPrefetch *pf);
+
+/* 纯函数：按方向算扩展后的 bbox（e7）。mapset_set_view_prefetch 内部也走它，
+ * 自检工具可以直接测"前方边距确实比后方大"，不用起图集。 */
+void mapset_prefetch_bbox(const int32_t vb[4], const MapPrefetch *pf,
+                          int32_t out[4]);
+
 /* 按省下标确保该省已加载（maneuver/snap 访问特定省前调用，避免卸载后悬垂访问）。 */
 void mapset_ensure_loaded(MapSet *ms, int prov);
 

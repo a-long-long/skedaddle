@@ -1266,6 +1266,9 @@ void MainWindow::applyExtSignal()
         m_a->ext_fix_mode = f.mode ? f.mode : (f.quality > 0 ? 2 : 0);
         m_a->ext_nsats_used = f.nsats_used;
         m_a->ext_valid   = 1;
+        /* 方向性预取：低速时 NMEA 的 course 不可靠（静止时可能给 0 或乱跳），
+         * 只有确实在动才更新；停车后 TTL 过期自动退回对称视口。 */
+        if (f.speed_ms > 1.0) app_set_move_dir(m_a, f.course_deg, 2);
         /* 接管天顶图：喂真实卫星，关模拟。 */
         if (m_canvas && m_canvas->satModel()) {
             m_canvas->satModel()->setRealSatellites(m_nmea->sats());
@@ -2077,14 +2080,20 @@ void MainWindow::tick()
     /* 浏览到已下载区域外 → 直接打开「下载地图」窗并预选（一次性，回到有图才
      * 复位；2026-11-13 起不再先弹说明框）。用 cov_checked 把关：首帧还没真正
      * 查过覆盖时（cov_state 仍是初始 0=COV_NONE）不误开。
-     * COV_NONE/COV_BBOX_ONLY 来自 coverage.h，与 C 核心同一套判据。 */
-    bool outside = m_a->cov_checked &&
-                   (m_a->cov_state == COV_NONE || m_a->cov_state == COV_BBOX_ONLY);
-    if (outside && !m_covPrompted) {
+     * ★ 只认 COV_NONE（不在任何已下载省 bbox 内）。COV_BBOX_ONLY 是"省已下载、
+     *   这块没有路"（水域/未采集）或"显示层还在解码"，此时打开下载页会误导
+     *   用户去下已经有的省——coverage_hint() 自己也是这么说的。 */
+    bool outside = m_a->cov_checked && m_a->cov_state == COV_NONE;
+    /* 同一片无图区只提示一次；但建议下载的叶子变了（从河北外沿走到河南外沿）
+     * 就再提示一次，否则用户会以为"下载页只认第一次那个省"。 */
+    const QString wantLeaf = QString::fromLatin1(m_a->cov_place.dl_name);
+    if (outside && (!m_covPrompted || wantLeaf != m_covPromptedLeaf)) {
         m_covPrompted = true;
+        m_covPromptedLeaf = wantLeaf;
         promptDownloadOutside();
     } else if (!outside) {
         m_covPrompted = false;
+        m_covPromptedLeaf.clear();
     }
 
     /* 外部（如 C 核心自绘设置面板 / 直接改 settings）改了语言 → 同步刷新 Qt 控件。

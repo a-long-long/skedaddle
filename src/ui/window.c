@@ -1289,6 +1289,9 @@ void app_nav_sim_tick(App *a)
     int arrived = navsim_advance(&a->sim, dt);
     /* 车头就是定位点：模拟 GNSS 永远给出"我在路上" 的位置 */
     navsim_locate(&a->sim, a->sim.car_lat, a->sim.car_lon);
+    /* 方向性预取：模拟车头航向就是移动方向。只在跟随时用——不跟随说明
+     * 用户自己拖着看，方向应由 MapCanvas 的拖动分支负责，别被车头抢走。 */
+    if (a->sim_follow) app_set_move_dir(a, a->sim.heading_deg, 1);
     /* ★★ 播报在 sim_paused 置位**之前**调用（历史习惯，仍保留）：
      *   到达那一刻"您已到达目的地附近，导航结束"要能说出来。
      *   ★ 现在更稳的兜底在 src/ui/voice_wire.c 的 nav_voice_frame：
@@ -1381,6 +1384,41 @@ void app_focus_point(const App *a, double *lat, double *lon)
 {
     if (a->sim_on) { *lat = a->sim.car_lat; *lon = a->sim.car_lon; }
     else           { *lat = a->view.lat;    *lon = a->view.lon; }
+}
+
+/* ---- 方向性预取（2026-11-29）----
+ * 方向 TTL：停下/拖完后 2.5 秒内仍按该方向预取，之后退回对称边距。
+ * 太短会在低帧率时闪回；太长会让"掉头/拖回"后的预取方向明显滞后。 */
+#define APP_MOVE_DIR_TTL_MS 2500
+/* 预取比例（相对视口高度）：前方 1 屏、后方 1/4 屏、侧向 1/2 屏。 */
+#define APP_PREFETCH_AHEAD  1.0
+#define APP_PREFETCH_BEHIND 0.25
+#define APP_PREFETCH_SIDE   0.5
+
+void app_set_move_dir(App *a, double deg, int src)
+{
+    if (!a || !isfinite(deg)) return;
+    while (deg < 0.0)    deg += 360.0;
+    while (deg >= 360.0) deg -= 360.0;
+
+    /* 手动拖动短时优先：导航/外部航向每帧都在写，不挡一下会把拖动方向
+     * 立刻覆盖掉，用户拖到哪边都看不到"前方"预取。1.5 s 后交还航向。 */
+    uint64_t now = sk_now_ms();
+    if (src != 3 && a->move_dir_src == 3 &&
+        a->move_dir_ms != 0 && now - a->move_dir_ms < 1500)
+        return;
+
+    a->move_dir_deg = deg;
+    a->move_dir_ms  = now;
+    a->move_dir_src = src;
+}
+
+int app_get_move_dir(const App *a, double *deg)
+{
+    if (!a || a->move_dir_ms == 0) return 0;
+    if (sk_now_ms() - a->move_dir_ms > APP_MOVE_DIR_TTL_MS) return 0;
+    if (deg) *deg = a->move_dir_deg;
+    return 1;
 }
 
 /* 关注点有没有地图数据？
@@ -1509,8 +1547,19 @@ static void paint_frame(Raster *rs, App *a, PaintStats *st)
      *   卸省会 munmap 正在被搜索的映射；加载新省同样会改 loaded/指针。
      *   算路结束后下一帧再恢复正常的按需加载/卸载。 */
     int nav_busy = nav_busy_snapshot(a);
-    if (!nav_busy)
-        mapset_set_view(&a->ms, evb);   /* 进省才加载、离省卸载（见 mapset.c） */
+    if (!nav_busy) {
+        /* 方向性预取：前方多读 1 屏，后方/侧向保底。没有有效方向（刚启动、
+         * 停车超过 TTL）时退回旧的对称 50% 边距，行为与之前一致。 */
+        MapPrefetch pf = { -1.0, 0.0, 0.5, 0.5 };
+        double dir;
+        if (app_get_move_dir(a, &dir)) {
+            pf.dir_deg = dir;
+            pf.ahead   = APP_PREFETCH_AHEAD;
+            pf.behind  = APP_PREFETCH_BEHIND;
+            pf.side    = APP_PREFETCH_SIDE;
+        }
+        mapset_set_view_prefetch(&a->ms, evb, &pf);   /* 进省才加载、离省卸载 */
+    }
 
     /* ★ 整省被别的省完全包含的（dup_of >= 0，加载时按 bbox 包含 + 抽样
        ≥99% 命中判定，实测北京/天津 ⊂ 河北 100%）——渲染直接跳过，不去重、

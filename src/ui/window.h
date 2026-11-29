@@ -185,6 +185,16 @@ typedef struct {
     double        cov_lat, cov_lon;
     CovPlace      cov_place;      /* 反查结果（国家/省/市/区 + 建议下载项） */
     char          cov_hint[1024]; /* 完整提示，位置变化时打印一次 */
+
+    /* ---- 方向性预取（2026-11-29）----
+     * 视口按移动方向非对称扩展：前方 1 屏、后方 1/4 屏、侧向 1/2 屏。
+     * 方向来源优先级：手动拖动（短时优先）> 模拟导航航向 > 外部 NMEA 航向。
+     * move_dir_ms 为 0 或超过 TTL 时视为无方向，退回旧的对称 50% 边距。
+     * ★ 只在"视口真的在动"时更新；停下后 TTL 过期，避免一直朝旧方向预取。 */
+    double        move_dir_deg;   /* 0=北，顺时针 */
+    uint64_t      move_dir_ms;    /* 最后一次有效方向的时刻 */
+    int           move_dir_src;   /* 0=无 1=sim 2=ext 3=drag（诊断/自检用） */
+
     /* ---- 图集根目录 + 自愈选项（供"下载新省后无需重启重加载"）---- */
     char          graph_dir[1024]; /* app_init 传入的图集根（products/graph 或单省目录） */
     AutoBuildOpt  ab;              /* 自愈选项（reload 时用同一份） */
@@ -301,6 +311,15 @@ static inline uint8_t app_ovl_a(const App *a, SkOverlay id)
  * 无地图区域提示按它判断，无头验收的判据也必须按它——两处各写一遍的话，
  * 出现"视口有图、车头无图"这种混合情况时就会一边弹提示一边判失败。 */
 void app_focus_point(const App *a, double *lat, double *lon);
+
+/* ---- 方向性预取：方向状态（2026-11-29）----
+ * app_set_move_dir：记录一次移动方向（0=北，顺时针）。src 仅用于诊断/自检：
+ *   1=模拟导航 2=外部 NMEA 3=手动拖动。手动拖动在短时内优先于导航航向，
+ *   避免"刚拖完地图、下一帧航向又把方向抢回去"。
+ * app_get_move_dir：取当前有效方向；未设置或已超过 TTL（约 2.5 s）返回 0。
+ * 两个函数都不碰渲染，纯状态；Qt/C 两条前端共用同一份口径。 */
+void app_set_move_dir(App *a, double deg, int src);
+int  app_get_move_dir(const App *a, double *deg);
 
 /* 收尾（释放资源 + 落盘设置）。Qt 前端在退出前调它（qt_main.cpp）。
    注：原 SDL 窗口版的主循环 app_run 随 window_sdl.c 于 #88 一并移除，

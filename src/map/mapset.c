@@ -10,6 +10,10 @@
 #include "utils/geo.h"
 #include "utils/plat.h"
 
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
 /* 显示层分 tile 的前向声明（定义在 src_close 之后） */
 static int  disp_open(MapSrc *s);
 static void src_free_disp(MapSrc *s);
@@ -826,14 +830,71 @@ static void mapset_publish_display(MapSet *ms);
 static void mapset_dispatch_display(MapSet *ms, int prov);
 static void dmap_worker(void *arg);
 
+/* 按方向把视口扩成"后方少、前方多、侧向保底"的轴对齐 bbox。
+ *
+ * 尺度：用视口纬向跨度 dlat 当作"一屏地面距离"（与视口高度对应），
+ * 方向分解成北/东两个分量后分别加到四条边上。这样"前方 1 屏"在任意
+ * 航向下都表示同样的地面距离，而不是经度上被 cos(lat) 放大/缩小。
+ * 无方向（dir<0 或 ahead<=0）时退回旧的对称边距语义。 */
+void mapset_prefetch_bbox(const int32_t vb[4], const MapPrefetch *pf, int32_t out[4])
+{
+    double dlat = ((double)vb[2] - (double)vb[0]) * 1e-7;
+    if (dlat <= 0.0) dlat = 1e-7;
+    double midlat = ((double)vb[0] + (double)vb[2]) * 0.5e-7;
+    double coslat = cos(midlat * M_PI / 180.0);
+    if (coslat < 0.05) coslat = 0.05;          /* 极区保护：别把经度放大到无穷 */
+
+    double mN, mS, mE, mW;
+    if (pf && isfinite(pf->dir_deg) && pf->dir_deg >= 0.0 && pf->ahead > 0.0) {
+        double rad = pf->dir_deg * M_PI / 180.0;
+        double c = cos(rad), s = sin(rad);
+        double a = pf->ahead, b = pf->behind, sd = pf->side;
+        /* 北/南边：前进分量 + 后退分量 + 侧向分量在北向上的投影。
+         * 侧向单位向量 = (东=cos, 北=-sin)，故北向投影是 |sin|。 */
+        mN = dlat * (a * fmax(c, 0.0) + b * fmax(-c, 0.0) + sd * fabs(s));
+        mS = dlat * (a * fmax(-c, 0.0) + b * fmax(c, 0.0) + sd * fabs(s));
+        /* 东/西边：同上，但经度要除以 cos(lat) 才是同样的地面距离；
+         * 侧向单位向量的东向投影是 |cos|。 */
+        mE = dlat * (a * fmax(s, 0.0) + b * fmax(-s, 0.0) + sd * fabs(c)) / coslat;
+        mW = dlat * (a * fmax(-s, 0.0) + b * fmax(s, 0.0) + sd * fabs(c)) / coslat;
+    } else {
+        double dlon = ((double)vb[3] - (double)vb[1]) * 1e-7;
+        double sd = pf ? pf->side : 0.5;
+        mN = mS = dlat * sd;
+        mE = mW = dlon * sd;
+    }
+
+    /* 用 int64 中间量，避免缩到全球视野时 int32 溢出；再夹到合法经纬度。 */
+    int64_t la0 = (int64_t)vb[0] - (int64_t)(mS * 1e7);
+    int64_t lo0 = (int64_t)vb[1] - (int64_t)(mW * 1e7);
+    int64_t la1 = (int64_t)vb[2] + (int64_t)(mN * 1e7);
+    int64_t lo1 = (int64_t)vb[3] + (int64_t)(mE * 1e7);
+    if (la0 < -900000000LL) la0 = -900000000LL;
+    if (la1 >  900000000LL) la1 =  900000000LL;
+    if (lo0 < -1800000000LL) lo0 = -1800000000LL;
+    if (lo1 >  1800000000LL) lo1 =  1800000000LL;
+    out[0] = (int32_t)la0;
+    out[1] = (int32_t)lo0;
+    out[2] = (int32_t)la1;
+    out[3] = (int32_t)lo1;
+}
+
 void mapset_set_view(MapSet *ms, const int32_t vb[4])
+{
+    /* 旧语义：四周各扩 50%。保留给不关心方向的调用方（离屏、工具、单省演示）。 */
+    MapPrefetch pf = { -1.0, 0.0, 0.5, 0.5 };
+    mapset_set_view_prefetch(ms, vb, &pf);
+}
+
+void mapset_set_view_prefetch(MapSet *ms, const int32_t vb[4],
+                              const MapPrefetch *pf)
 {
     if (!ms || ms->n == 0) return;
     mapset_publish_display(ms);   /* 把后台线程已解完的省挂上显示层 */
-    /* 边距：视口四周各扩 50%，让即将滚入的相邻省提前打开，也覆盖吸附/导航预览 */
-    int32_t m  = (vb[2] - vb[0]) / 2;
-    int32_t mn = (vb[3] - vb[1]) / 2;
-    int32_t eb[4] = { vb[0] - m, vb[1] - mn, vb[2] + m, vb[3] + mn };
+    /* 边距：无方向时等价于旧的"四周各扩 50%"；有方向时前方多读、后方少读。
+     * 让即将滚入的相邻省/瓦片提前打开，也覆盖吸附/导航预览。 */
+    int32_t eb[4];
+    mapset_prefetch_bbox(vb, pf, eb);
     /* 记下展开视口：publish 在下一帧顶部要看"这省还在不在视口"来决定是否
      * 兑现推迟的卸载（放在循环之前，本帧的 dispatch/LRU 也用得到）。 */
     memcpy(ms->view_last, eb, sizeof(ms->view_last));

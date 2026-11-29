@@ -24,6 +24,10 @@ double sk_haversine_m(double lat1, double lon1, double lat2, double lon2);
    建图时算边权用它（误差在几十公里内可忽略）。 */
 double sk_fast_dist_m(int32_t lat1_e7, int32_t lon1_e7, int32_t lat2_e7, int32_t lon2_e7);
 
+/* 初始方位角（度，0=北，顺时针 0..360）。用于"按移动方向预取地图"：
+   手动拖动时由前后两个视口中心算方向；导航航向直接来自 sim/ext，不走这里。 */
+double sk_bearing_deg(double lat1, double lon1, double lat2, double lon2);
+
 /* Web Mercator：只用于显示，不用于测距。
    返回归一化到 [0,1] 的世界坐标（原点左上）。 */
 void sk_mercator(double lat, double lon, double *wx, double *wy);

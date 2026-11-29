@@ -752,8 +752,15 @@ void MapCanvas::mouseMoveEvent(QMouseEvent *e)
             double la1, lo1, la2, lo2;
             mv_unproject(&m_a->view, m_lastx, m_lasty, &la1, &lo1);
             mv_unproject(&m_a->view, ex, ey, &la2, &lo2);
+            double old_lat = m_a->view.lat, old_lon = m_a->view.lon;
             m_a->view.lat += la1 - la2;
             m_a->view.lon += lo1 - lo2;
+            /* 方向性预取：用"视口中心实际移动的方向"，而不是屏幕 dx/dy。
+             * 拖右看左时中心向西移 ⇒ 前方是西，正好是即将滚入屏幕的那一侧。
+             * 1~2 px 的抖动不算移动，避免方向被鼠标噪声带着乱跳。 */
+            if (abs(dx) + abs(dy) >= 3)
+                app_set_move_dir(m_a, sk_bearing_deg(old_lat, old_lon,
+                                                     m_a->view.lat, m_a->view.lon), 3);
             m_a->need_redraw = 1;
         }
     }
