@@ -5,14 +5,15 @@
  *   Section 目录表 nsec × 32B: name[24], offset, size
  *   Section 数据：每 section 内 [nfiles(4B)][TOC(nfiles×8B)][文件名池][zstd 数据]
  *
- * 第一步只做：nm_open() + routing 段解压到内存。
- * disp/contour 段先不接（mapset.c 用旧 PBF 解码兜底）。
+ * 第一步：nm_open() + routing 段解压到内存。
+ * 2a：把 NmFile 包装成 NMBinFile 塞进 MapSrc。
  */
 #ifndef SK_NM_READ_H
 #define SK_NM_READ_H
 
 #include <stdint.h>
 #include <stddef.h>
+#include "binfmt.h"   /* NMBinFile */
 
 #ifdef __cplusplus
 extern "C" {
@@ -47,6 +48,12 @@ void nm_close(NmMap *m);
 
 /* 按名查找 routing 段文件（如 "nodes.bin"），找不到返回 NULL */
 const NmFile *nm_routing_find(const NmMap *m, const char *name);
+
+/* 2a：把 NmFile 内存块包装成 NMBinFile（mapped=0, malloc 模式）
+ * rec_size: 每条记录字节数（nodes=20, edges=18, osm_ids=8）
+ * 返回 0 成功 */
+int  nm_wrap_to_nmbin(const NmFile *nf, uint32_t kind, uint32_t rec_size,
+                       NMBinFile *out);
 
 #ifdef __cplusplus
 }

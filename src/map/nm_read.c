@@ -181,3 +181,29 @@ void nm_close(NmMap *m)
         m->mmap = NULL;
     }
 }
+
+/* 2a：把 NmFile 内存块包装成 NMBinFile（mapped=0, malloc 模式）
+ * 所有权转移：NmFile.data 指针给 NMBinFile.data，NmFile.data 置 NULL 防止 double-free
+ * rec_size: 每条记录字节数（nodes=20, edges=18, osm_ids=8） */
+int nm_wrap_to_nmbin(const NmFile *nf, uint32_t kind, uint32_t rec_size,
+                     NMBinFile *out)
+{
+    if (!nf || !nf->data || !out) return -1;
+    memset(out, 0, sizeof(*out));
+
+    /* header */
+    memcpy(out->hdr.magic, "NMBIN", 5);
+    out->hdr.version    = 1;
+    out->hdr.kind       = kind;
+    out->hdr.rec_size   = rec_size;
+    out->hdr.rec_count  = (uint64_t)nf->size / rec_size;
+    out->hdr.payload_bytes = nf->size;
+
+    /* data 直接接管 NmFile.data 指针（所有权转移） */
+    out->data      = nf->data;
+    out->data_len  = nf->size;
+    out->mapped    = 0;   /* malloc 模式 */
+    out->mmap_base = NULL;
+
+    return 0;
+}
