@@ -2039,8 +2039,9 @@ z9 分解（第 2 帧）：背景 0 / **面 65** / 路 43 / 线 20 / 标注 3。
    （调用方显式给了 `--heur-w` 就照用，不受影响）。
 2. **44 条城市对的完整分布 A/B**（`scripts/citypairs.py`，已脚本化）：
    基线 vs LM+w=1.2，跑在后台。这是"中位/p90/最慢"的最终数字，待补。
-3. **`lm.bin` 还没接进 `sync_maps.sh`** ⇒ 全新检出没有表，会静默退回旧启发式。
-   需要加一段（86 s / 2.6 GB，按"省 manifest 指纹"决定是否重建）。
+3. 【**已完成** 2026-12-06】`lm.bin` 已接入 `sync_maps.sh`（[scripts/sync_maps.sh:388-445](scripts/sync_maps.sh)）：
+   按"省 manifest (nodes,edges,binfmt_version) + lmver + nlm + lmfp"算 MD5 指纹，
+   匹配则 SKIP，不匹配调 lmbuild_cli 重建（86s / 2.6GB），临时文件写完才 mv。
 4. 【**已完成** 2026-12-06】`LmHeader` 图指纹：已加 `nprov` + `total_nodes`，版本顶到 2，
    `lm_table_match()` 在 [route.c:92](src/route/route.c) 加载后校验，不匹配则 free 退回直线启发式
    并打 stderr 警告。lmbuild_cli 写入指纹。
