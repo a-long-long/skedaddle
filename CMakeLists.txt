@@ -822,6 +822,9 @@ sk_link_tool(skedaddle_units_selftest skedaddle_route skedaddle_map skedaddle_ge
 add_executable(skedaddle_nmbin_schema_selftest tools/nmbin_schema_selftest.c)
 sk_link_tool(skedaddle_nmbin_schema_selftest skedaddle_map)
 
+# .nm 单文件打包器（v1：目录 → 单文件，routing/disp/contour 三段）
+add_executable(skedaddle_nm_pack tools/nm_pack.c)
+
 # O2：内容摘要全链判据（标准向量 + 翻字节/截断/换哈希负向注入）
 add_executable(skedaddle_nmbin_verify tools/nmbin_verify.c)
 sk_link_tool(skedaddle_nmbin_verify skedaddle_map)
