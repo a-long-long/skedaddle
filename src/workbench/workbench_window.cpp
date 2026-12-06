@@ -292,13 +292,15 @@ void WorkbenchWindow::onConvertClicked()
 }
 
 /* ---------------------------------------------------------------------------
- * Tab ③：生成等高线（自动串联两步）
+ * Tab ③：生成等高线（三步自动串联）
  *   1) python tools/download_srtm.py --bbox=<省bbox> --out=<省>/srtm/
  *   2) build_rel/skedaddle_gen_contours.exe --out-dir=<省> --hgt-dir=<省>/srtm/ --bbox=<省bbox>
+ *   3) build_rel/skedaddle_gen_terrain.exe --out-dir=<省>/terrain --hgt-dir=<省>/srtm/
  *
  *   实现要点（参考 Qt 多线程经验）：
- *   - 第一步 onDone(true) 时自动触发第二步，失败则中止流水线并打日志。
- *   - 上下文（provDir/bbox/hgtDir）全部固化在 lambda 捕获里，不读 UI 控件当前状态。
+ *   - 每步 onDone(true) 自动触发下一步，任何一步失败则中止流水线并打日志。
+ *   - 上下文（provDir/bbox/hgtDir/terrDir）全部固化在 lambda 捕获链里，不读 UI。
+ *   - 第三步复用 m_contoursProc（同一流水线延续），日志统一输出到 m_contoursLog。
  *   - bbox 让用户手填（QInputDialog）；后续可从 nmbin 的 manifest 自动读取。
  * ------------------------------------------------------------------------- */
 void WorkbenchWindow::onContoursClicked()
@@ -319,26 +321,51 @@ void WorkbenchWindow::onContoursClicked()
     if (!ok || bbox.isEmpty()) return;
 
     const QString hgtDir = provDir + "/srtm";
+    const QString terrDir = provDir + "/terrain";
     QDir().mkpath(hgtDir);
+    QDir().mkpath(terrDir);
 
     m_contoursLog->append(tr("=== 流水线：%1 ===").arg(province));
+
+    /* 第三步：gen_terrain（等高线成功后自动触发） */
+    auto step3 = [this, provDir, hgtDir, terrDir]() {
+        m_contoursLog->append(tr("=== 第三步：生成地形栅格 ==="));
+        const QString prog = m_repo + "/build_rel/skedaddle_gen_terrain.exe";
+        QStringList args;
+        args << "--out-dir=" + terrDir << "--hgt-dir=" + hgtDir;
+        runCli(&m_contoursProc, m_contoursBtn, m_contoursLog, prog, args, m_repo,
+               [this](bool ok3) {
+            if (ok3)
+                m_contoursLog->append(tr("✓ 全流水线完成（下载→等高线→地形栅格）"));
+            else
+                m_contoursLog->append(tr("✗ 地形栅格生成失败"));
+        });
+    };
+
+    /* 第二步：gen_contours（SRTM 下载成功后自动触发） */
+    auto step2 = [this, provDir, hgtDir, bbox, step3]() {
+        m_contoursLog->append(tr("=== 第二步：生成等高线 ==="));
+        const QString prog = m_repo + "/build_rel/skedaddle_gen_contours.exe";
+        QStringList args;
+        args << "--out-dir=" + provDir
+             << "--hgt-dir=" + hgtDir
+             << "--bbox=" + bbox;
+        runCli(&m_contoursProc, m_contoursBtn, m_contoursLog, prog, args, m_repo,
+               [this, step3](bool ok2) {
+            if (ok2) {
+                m_contoursLog->append(tr("✓ 等高线生成完成，自动进入下一步"));
+                step3();
+            } else {
+                m_contoursLog->append(tr("✗ 等高线生成失败，流水线中止"));
+            }
+        });
+    };
 
     /* 第一步：下载 SRTM。成功后自动触发第二步。 */
     const QString py = "python";
     QStringList args1;
     args1 << m_repo + "/tools/download_srtm.py"
           << "--bbox=" + bbox << "--out=" + hgtDir;
-
-    /* 第二步（lambda 捕获所有上下文，不读 UI） */
-    auto step2 = [this, provDir, hgtDir, bbox]() {
-        m_contoursLog->append(tr("=== 第二步：生成等高线 ==="));
-        const QString prog = m_repo + "/build_rel/skedaddle_gen_contours.exe";
-        QStringList args2;
-        args2 << "--out-dir=" + provDir
-              << "--hgt-dir=" + hgtDir
-              << "--bbox=" + bbox;
-        runCli(&m_contoursProc, m_contoursBtn, m_contoursLog, prog, args2, m_repo);
-    };
 
     runCli(&m_contoursProc, m_contoursBtn, m_contoursLog, py, args1, m_repo,
            [this, step2](bool success) {
