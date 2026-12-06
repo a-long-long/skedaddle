@@ -152,8 +152,33 @@ int main()
         chk(found, "GSV 缺方位：回退 0 且不丢仰角/SNR");
     }
 
+    /* ⑧.bis GN 混合句着色（独立 parser，不污染上面的累计行统计）：
+     * GN talker 的 GSV 没有系统字段，靠 PRN 号段反推：
+     *   · PRN 33-64 = 北斗独占段 → 反推为 BDS
+     *   · PRN 1-32  = GPS/GLO/GAL 重叠段 → 保持 GPS 默认色（不猜错）
+     * 用 $GNGSV 发一组 2 段、共 5 颗：2 颗北斗段（PRN33/34）+ 3 颗 GPS 段（PRN1/2/5）。 */
+    {
+        SkNmeaParser gn;
+        gn.feed(mk_nmea("GNGSV,2,1,05,01,40,083,46,02,17,308,41,05,07,344,39"));
+        gn.feed(mk_nmea("GNGSV,2,2,05,33,22,228,45,34,15,270,40"));
+        const auto &s = gn.sats();
+        chk((int)s.size() == 5, "GN混合句：累计 5 颗卫星");
+        int bds = 0, gps = 0;
+        bool bds33 = false, gps1 = false;
+        for (const SkNmeaSat &x : s) {
+            if (x.system == SKN_BDS) bds++;
+            if (x.system == SKN_GPS) gps++;
+            if (x.prn == 33 && x.system == SKN_BDS) bds33 = true;
+            if (x.prn == 1  && x.system == SKN_GPS) gps1  = true;
+        }
+        chk(bds == 2, "GN混合句：PRN33/34 反推为北斗 BDS（2 颗）");
+        chk(gps == 3, "GN混合句：PRN1/2/5 保持 GPS 默认色（3 颗）");
+        chk(bds33 && gps1, "GN混合句：PRN33=BDS 且 PRN1=GPS 逐星反推正确");
+    }
+
     /* ⑨ 行统计：共 11 次 feed，其中坏校验和那句不计入 linesParsed
-     * → 10 条有效行（GGA/RMC/RMC(V)/GSV×4/GL/BD/GA/GSA/GAGSV）。 */
+     * → 10 条有效行（GGA/RMC/RMC(V)/GSV×4/GL/BD/GA/GSA/GAGSV）。
+     *   ⑧.bis 用的是独立 parser gn，不计入 p 的统计。 */
     chk(p.linesParsed() == 10, "统计：有效行累计数 = 10（坏校验和不计入）");
 
     if (fail == 0) {
