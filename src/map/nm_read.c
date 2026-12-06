@@ -1,7 +1,14 @@
 /* nm_read.c — 读取 .nm 单文件格式（见 nm_read.h）
  *
- * 第一步：nm_open() + routing 段解压到内存。
- * disp/contour 段暂不接。
+ * 格式（tools/nm_pack.c 写入）：
+ *   Header 128B: magic/NMAP, version=2, nsec=3, bbox(w,e,s,n)
+ *   Section 目录表 nsec × 32B: name[24]+offset+size（实际 offset/size 回写不全，不能依赖）
+ *   Section 数据顺序拼接：
+ *     [nfiles u32][TOC nfiles×8B: path_off u32 + raw_sz u32][文件名池][zstd 帧顺序拼接]
+ *   空文件（raw_sz==0）不写 zstd 帧，但 TOC 仍有条目。
+ *
+ * 解析策略：routing_off 固定 = 128 + nsec*32 = 224。顺序解析 routing → disp → contour，
+ * 每个 section 读完后 dp 指向下一个 section 开头。
  */
 #include "nm_read.h"
 #include "../utils/mem.h"
@@ -18,6 +25,70 @@ static uint32_t rd_u32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1]<<8) | ((uint32_t)p[2]<<16) | ((uint32_t)p[3]<<24);
 }
 static int32_t rd_i32(const uint8_t *p) { return (int32_t)rd_u32(p); }
+
+/* 解析一个 section 头，算出 data_start（zstd 帧开始位置，相对 section 开头）。
+ * 扫描所有 TOC 条目的 path_off + strlen(name)+1，取最大值对齐到 4。
+ * 返回 data_start 相对 section 开头的偏移；失败返回 (uint32_t)-1。 */
+static uint32_t section_data_start(const uint8_t *sec, uint32_t nfiles)
+{
+    uint32_t name_pool_start = 4 + nfiles * 8;
+    uint32_t max_end = 0;
+    for (uint32_t i = 0; i < nfiles; i++) {
+        const uint8_t *toc = sec + 4 + i * 8;
+        uint32_t path_off = rd_u32(toc);
+        const char *name = (const char *)(sec + name_pool_start + path_off);
+        /* strlen 上限保护（避免越界读） */
+        size_t namelen = strnlen(name, 256);
+        uint32_t end = path_off + (uint32_t)namelen + 1;
+        if (end > max_end) max_end = end;
+    }
+    uint32_t data_start = name_pool_start + max_end;
+    while (data_start & 3) data_start++;
+    return data_start;
+}
+
+/* 解压一个 zstd 帧。
+ * dp: 帧开头
+ * avail: 可用字节数
+ * raw_sz: TOC 里记录的原始大小（作为目标 buffer 大小回退）
+ * out_data: 输出 malloc buffer
+ * out_size: 输出解压后大小
+ * 返回帧消耗的字节数（压缩后大小）；失败返回 0。 */
+static uint32_t decompress_frame(const uint8_t *dp, size_t avail, uint32_t raw_sz,
+                                   uint8_t **out_data, uint32_t *out_size)
+{
+    /* 先拿帧大小——避免 ZSTD_decompress 把多帧拼起来解压 */
+    size_t frame_sz = ZSTD_findFrameCompressedSize(dp, avail);
+    if (ZSTD_isError(frame_sz)) {
+        /* 不是 zstd 帧——未压缩 fallback */
+        size_t copy_sz = raw_sz;
+        if (copy_sz > avail) copy_sz = avail;
+        *out_data = malloc(copy_sz ? copy_sz : 1);
+        if (!*out_data) return 0;
+        memcpy(*out_data, dp, copy_sz);
+        *out_size = (uint32_t)copy_sz;
+        return (uint32_t)copy_sz;
+    }
+
+    /* 目标大小：优先用帧内 content size，否则用 TOC raw_sz */
+    size_t dst_sz = raw_sz;
+    unsigned long long content_sz = ZSTD_getFrameContentSize(dp, frame_sz);
+    if (content_sz != ZSTD_CONTENTSIZE_ERROR && content_sz != ZSTD_CONTENTSIZE_UNKNOWN) {
+        dst_sz = (size_t)content_sz;
+    }
+    if (dst_sz == 0) dst_sz = 1;
+
+    uint8_t *buf = malloc(dst_sz);
+    if (!buf) return 0;
+    size_t decomp_sz = ZSTD_decompress(buf, dst_sz, dp, frame_sz);
+    if (ZSTD_isError(decomp_sz)) {
+        free(buf);
+        return 0;
+    }
+    *out_data = buf;
+    *out_size = (uint32_t)decomp_sz;
+    return (uint32_t)frame_sz;
+}
 
 int nm_open(const char *path, NmMap *out, char *err, size_t err_sz)
 {
@@ -49,180 +120,128 @@ int nm_open(const char *path, NmMap *out, char *err, size_t err_sz)
         if (err) snprintf(err, err_sz, "nm: 不支持版本 %u（要 2）", ver);
         nm_close(out); return -1;
     }
-    /* bbox: w,e,s,n @ offset 12-27 */
     out->bbox_w = rd_i32(base + 12);
     out->bbox_e = rd_i32(base + 16);
     out->bbox_s = rd_i32(base + 20);
     out->bbox_n = rd_i32(base + 24);
 
-    /* routing_off = header(128) + section 目录表(3×32) = 224（固定）
-     * 不依赖 section 目录表的 size/offset 字段（nm_pack 没回写）
-     * 策略：从 routing_off 开始，顺序读 nfiles 个 zstd 帧，每帧解压一个文件 */
+    /* routing_off = header(128) + section 目录表(nsec×32) */
     uint32_t routing_off = NM_HEADER_SIZE + nsec * NM_SECTION_HDR;
-    uint32_t routing_sz  = (uint32_t)(flen - routing_off);
-    if (!routing_off || !routing_sz) {
-        if (err) snprintf(err, err_sz, "nm: 无 routing section (off=%u sz=%u flen=%zu)", routing_off, routing_sz, flen);
-        nm_close(out); return -1;
-    }
-    if ((size_t)routing_off + routing_sz > flen) {
-        if (err) snprintf(err, err_sz, "nm: routing 越界 (off=%u sz=%u end=%u flen=%zu)", routing_off, routing_sz, routing_off + routing_sz, flen);
+    if (routing_off >= flen) {
+        if (err) snprintf(err, err_sz, "nm: routing_off=%u >= flen=%zu", routing_off, flen);
         nm_close(out); return -1;
     }
 
-    /* 解析 routing section */
+    /* ============ routing 段 ============ */
     uint8_t *rp = base + routing_off;
     uint32_t nfiles = rd_u32(rp);
-    uint32_t toc_base = 4;                    /* TOC 相对 section 起始 */
-    uint32_t name_pool_start = toc_base + nfiles * 8;
-    uint32_t data_start      = name_pool_start;
-    /* 对齐到 4 */
-    while (data_start & 3) data_start++;
-
-    /* 解压每个文件 */
+    if (nfiles > 100000) {
+        if (err) snprintf(err, err_sz, "nm: routing nfiles=%u 异常", nfiles);
+        nm_close(out); return -1;
+    }
+    uint32_t r_data_start = section_data_start(rp, nfiles);
     out->routing = calloc(nfiles, sizeof(NmFile));
     if (!out->routing) { nm_close(out); return -1; }
     out->n_routing = (int)nfiles;
 
+    uint8_t *dp = rp + r_data_start;
+    uint8_t *dp_end = base + flen;
     for (uint32_t i = 0; i < nfiles; i++) {
-        uint8_t *toc = rp + toc_base + i * 8;
+        uint8_t *toc = rp + 4 + i * 8;
         uint32_t path_off = rd_u32(toc);
         uint32_t raw_sz   = rd_u32(toc + 4);
-        /* 文件名 */
-        const char *fname = (const char *)(rp + name_pool_start + path_off);
-        /* 数据位置：顺序拼接（跳过对齐） */
-        uint32_t data_off = data_start;
-        for (uint32_t k = 0; k < i; k++) {
-            /* 之前文件的压缩大小 = raw_sz（注意：TOC 的 size 是原始大小，
-             * 但实际压缩后大小要从 zstd 帧头读——简化：用 ZSTD_getFrameContentSize 拿解压后大小，
-             * 再从 TOC 的 size 字段反推压缩大小不对。
-             * 简化策略：用 ZSTD_findDecompressedSize 从当前位置读帧，
-             * 帧结束后跳到下一帧。但这样要顺序扫描。
-             *
-             * 更简单：nm_pack.c 写的时候 data 是顺序拼接，每段压缩后大小
-             * 存在 TOC 里？看 nm_pack.c:358-372，TOC 的 size 回写的是 raw_sz，
-             * 不是压缩后大小。所以无法直接跳转。
-             *
-             * 解决：顺序解压，每次解压完 ZSTD_findFrameCompressedSize 拿当前帧大小，
-             * 跳到下一帧。 */
-            (void)k;
-        }
-        /* 简化实现：顺序解压所有文件 */
-        /* 见下面循环——这里只是占位 */
-        (void)data_off;
-        (void)fname;
-        (void)raw_sz;
-    }
-
-    /* 顺序解压（从 data_start 开始，逐帧） */
-    uint8_t *dp = rp + data_start;
-    uint8_t *dp_end = rp + routing_sz;
-    for (uint32_t i = 0; i < nfiles && dp < dp_end; i++) {
-        /* 从 TOC 拿文件名 */
-        uint8_t *toc = rp + toc_base + i * 8;
-        uint32_t path_off = rd_u32(toc);
-        const char *fname = (const char *)(rp + name_pool_start + path_off);
+        const char *fname = (const char *)(rp + 4 + nfiles * 8 + path_off);
         strncpy(out->routing[i].name, fname, 63);
 
-        /* 解压这一帧 */
-        unsigned long long content_sz = ZSTD_getFrameContentSize(dp, (size_t)(dp_end - dp));
-        if (content_sz == ZSTD_CONTENTSIZE_ERROR || content_sz == ZSTD_CONTENTSIZE_UNKNOWN) {
-            /* 未压缩（fallback） */
-            uint32_t raw_sz = rd_u32(toc + 4);
-            if (raw_sz > (size_t)(dp_end - dp)) raw_sz = (uint32_t)(dp_end - dp);
-            out->routing[i].data = malloc(raw_sz ? raw_sz : 1);
-            memcpy(out->routing[i].data, dp, raw_sz);
-            out->routing[i].size = raw_sz;
-            dp += raw_sz;
-        } else {
-            size_t dst_sz = (size_t)content_sz;
-            uint8_t *buf = malloc(dst_sz ? dst_sz : 1);
-            size_t decomp_sz = ZSTD_decompress(buf, dst_sz, dp, (size_t)(dp_end - dp));
-            if (ZSTD_isError(decomp_sz)) {
-                free(buf);
-                if (err) snprintf(err, err_sz, "nm: 解压 %s 失败", fname);
-                nm_close(out); return -1;
-            }
-            out->routing[i].data = buf;
-            out->routing[i].size = (uint32_t)decomp_sz;
-            /* 跳到下一帧：用 ZSTD_findFrameCompressedSize */
-            size_t frame_sz = ZSTD_findFrameCompressedSize(dp, (size_t)(dp_end - dp));
-            if (ZSTD_isError(frame_sz)) break;
-            dp += frame_sz;
+        if (raw_sz == 0) {
+            out->routing[i].data = NULL;
+            out->routing[i].size = 0;
+            continue;
         }
+        size_t avail = (size_t)(dp_end - dp);
+        uint8_t *fdata = NULL; uint32_t fsz = 0;
+        uint32_t consumed = decompress_frame(dp, avail, raw_sz, &fdata, &fsz);
+        if (consumed == 0) {
+            if (err) snprintf(err, err_sz, "nm: 解压 routing/%s 失败", fname);
+            nm_close(out); return -1;
+        }
+        out->routing[i].data = fdata;
+        out->routing[i].size = fsz;
+        dp += consumed;
     }
+    /* nm_pack 写完每个 section 数据后对齐到 4 字节 */
+    while ((uint32_t)(dp - base) & 3) dp++;
 
-    /* 2a-1：disp 段（routing 解压完后 dp 就是 disp 段开头） */
-    uint8_t *disp_start = dp;   /* routing 循环结束后 dp 指向 disp 段 */
-    fprintf(stderr, "DEBUG: routing 解压完 dp=%p, base=%p, flen=%zu, nfiles=%u, dp_end=%p\n",
-            (void*)dp, (void*)base, flen, nfiles, (void*)dp_end);
-    if (disp_start < base + flen) {
-        uint8_t *dp_sec = disp_start;
-        uint32_t dnfiles = rd_u32(dp_sec);
-        uint32_t d_toc_base = 4;
-        uint32_t d_name_pool_start = d_toc_base + dnfiles * 8;
-        uint32_t d_data_start = d_name_pool_start;
-        while (d_data_start & 3) d_data_start++;
+    /* ============ disp 段（dp 现在指向 disp section 开头） ============ */
+    if (dp + 4 <= dp_end) {
+        uint32_t dnfiles = rd_u32(dp);
+        size_t d_avail = (size_t)(dp_end - dp);
+        if (dnfiles > 0 && dnfiles < 1000000 && (size_t)dnfiles * 8 + 4 < d_avail) {
+            uint8_t *dsec = dp;
+            uint32_t d_data_start = section_data_start(dsec, dnfiles);
+            out->disp_toc = calloc(dnfiles, sizeof(NmToc));
+            out->n_disp = (int)dnfiles;
 
-        out->disp_toc = calloc(dnfiles, sizeof(NmToc));
-        out->n_disp = (int)dnfiles;
-
-        uint8_t *ddp = dp_sec + d_data_start;
-        uint8_t *ddp_end = base + flen;   /* 粗略：到文件末尾 */
-        for (uint32_t i = 0; i < dnfiles; i++) {
-            uint8_t *toc = dp_sec + d_toc_base + i * 8;
-            uint32_t path_off = rd_u32(toc);
-            uint32_t raw_sz = rd_u32(toc + 4);
-            const char *fname = (const char *)(dp_sec + d_name_pool_start + path_off);
-            strncpy(out->disp_toc[i].name, fname, 63);
-            out->disp_toc[i].raw_size = raw_sz;
-            out->disp_toc[i].zstd_offset = (uint32_t)(ddp - base);
-            size_t frame_sz = ZSTD_findFrameCompressedSize(ddp, (size_t)(ddp_end - ddp));
-            if (!ZSTD_isError(frame_sz)) {
-                out->disp_toc[i].zstd_size = (uint32_t)frame_sz;
-                ddp += frame_sz;
-            } else {
-                out->disp_toc[i].zstd_size = raw_sz;
-                ddp += raw_sz;
-            }
-        }
-
-        /* 2a-1：contour 段（disp 解析完后 ddp 就是 contour 段开头） */
-        if (ddp < base + flen) {
-            uint8_t *cp = ddp;
-            uint32_t cnfiles = rd_u32(cp);
-            uint32_t c_toc_base = 4;
-            uint32_t c_name_pool_start = c_toc_base + cnfiles * 8;
-            uint32_t c_data_start = c_name_pool_start;
-            while (c_data_start & 3) c_data_start++;
-
-            out->contour = calloc(cnfiles, sizeof(NmFile));
-            out->n_contour = (int)cnfiles;
-            uint8_t *cdp = cp + c_data_start;
-            uint8_t *cdp_end = base + flen;
-            for (uint32_t i = 0; i < cnfiles && cdp < cdp_end; i++) {
-                uint8_t *toc = cp + c_toc_base + i * 8;
+            uint8_t *ddp = dsec + d_data_start;
+            for (uint32_t i = 0; i < dnfiles; i++) {
+                uint8_t *toc = dsec + 4 + i * 8;
                 uint32_t path_off = rd_u32(toc);
-                const char *fname = (const char *)(cp + c_name_pool_start + path_off);
-                strncpy(out->contour[i].name, fname, 63);
-
-                unsigned long long content_sz = ZSTD_getFrameContentSize(cdp, (size_t)(cdp_end - cdp));
-                if (content_sz == ZSTD_CONTENTSIZE_ERROR || content_sz == ZSTD_CONTENTSIZE_UNKNOWN) {
-                    uint32_t raw_sz = rd_u32(toc + 4);
-                    out->contour[i].data = malloc(raw_sz ? raw_sz : 1);
-                    memcpy(out->contour[i].data, cdp, raw_sz);
-                    out->contour[i].size = raw_sz;
-                    cdp += raw_sz;
+                uint32_t raw_sz = rd_u32(toc + 4);
+                const char *fname = (const char *)(dsec + 4 + dnfiles * 8 + path_off);
+                strncpy(out->disp_toc[i].name, fname, 63);
+                out->disp_toc[i].raw_size = raw_sz;
+                out->disp_toc[i].zstd_offset = (uint32_t)(ddp - base);
+                if (raw_sz == 0) {
+                    out->disp_toc[i].zstd_size = 0;
+                    continue;
+                }
+                size_t favail = (size_t)(dp_end - ddp);
+                /* 不实际解压，只拿帧大小 */
+                size_t frame_sz = ZSTD_findFrameCompressedSize(ddp, favail);
+                if (!ZSTD_isError(frame_sz)) {
+                    out->disp_toc[i].zstd_size = (uint32_t)frame_sz;
+                    ddp += frame_sz;
                 } else {
-                    size_t dst_sz = (size_t)content_sz;
-                    uint8_t *buf = malloc(dst_sz ? dst_sz : 1);
-                    size_t decomp_sz = ZSTD_decompress(buf, dst_sz, cdp, (size_t)(cdp_end - cdp));
-                    if (!ZSTD_isError(decomp_sz)) {
-                        out->contour[i].data = buf;
-                        out->contour[i].size = (uint32_t)decomp_sz;
-                        size_t frame_sz = ZSTD_findFrameCompressedSize(cdp, (size_t)(cdp_end - cdp));
-                        if (!ZSTD_isError(frame_sz)) cdp += frame_sz;
-                        else free(buf);
-                    } else free(buf);
+                    /* 未压缩 fallback */
+                    out->disp_toc[i].zstd_size = raw_sz;
+                    ddp += raw_sz;
+                }
+            }
+
+            /* ============ contour 段（ddp 现在指向 contour section 开头） ============ */
+            if (ddp + 4 <= dp_end) {
+                uint32_t cnfiles = rd_u32(ddp);
+                size_t c_avail = (size_t)(dp_end - ddp);
+                if (cnfiles > 0 && cnfiles < 10000 && (size_t)cnfiles * 8 + 4 < c_avail) {
+                    uint8_t *csec = ddp;
+                    uint32_t c_data_start = section_data_start(csec, cnfiles);
+                    out->contour = calloc(cnfiles, sizeof(NmFile));
+                    out->n_contour = (int)cnfiles;
+                    uint8_t *cdp = csec + c_data_start;
+                    for (uint32_t i = 0; i < cnfiles; i++) {
+                        uint8_t *toc = csec + 4 + i * 8;
+                        uint32_t path_off = rd_u32(toc);
+                        uint32_t raw_sz = rd_u32(toc + 4);
+                        const char *fname = (const char *)(csec + 4 + cnfiles * 8 + path_off);
+                        strncpy(out->contour[i].name, fname, 63);
+
+                        if (raw_sz == 0) {
+                            out->contour[i].data = NULL;
+                            out->contour[i].size = 0;
+                            continue;
+                        }
+                        size_t cavail = (size_t)(dp_end - cdp);
+                        uint8_t *fdata = NULL; uint32_t fsz = 0;
+                        uint32_t consumed = decompress_frame(cdp, cavail, raw_sz, &fdata, &fsz);
+                        if (consumed == 0) {
+                            out->contour[i].data = NULL;
+                            out->contour[i].size = 0;
+                            continue;
+                        }
+                        out->contour[i].data = fdata;
+                        out->contour[i].size = fsz;
+                        cdp += consumed;
+                    }
                 }
             }
         }
@@ -260,7 +279,18 @@ int nm_disp_decompress(const NmMap *m, const char *name,
         uint8_t *src = base + t->zstd_offset;
         size_t src_avail = m->mmap_sz - t->zstd_offset;
 
-        if (t->zstd_size == t->raw_size) {
+        /* zstd_size == raw_size 且很小：视为未压缩 fallback
+         * 否则一律按 zstd 帧解压 */
+        if (t->zstd_size > 0 && t->zstd_size == t->raw_size) {
+            uint8_t *buf = malloc(t->raw_size ? t->raw_size : 1);
+            memcpy(buf, src, t->raw_size);
+            *out_data = buf;
+            *out_size = t->raw_size;
+            return 0;
+        }
+        /* zstd 解压：先拿帧大小，避免 ZSTD_decompress 把多帧拼起来解压 */
+        size_t frame_sz = ZSTD_findFrameCompressedSize(src, src_avail);
+        if (ZSTD_isError(frame_sz)) {
             /* 未压缩 fallback */
             uint8_t *buf = malloc(t->raw_size ? t->raw_size : 1);
             memcpy(buf, src, t->raw_size);
@@ -268,10 +298,13 @@ int nm_disp_decompress(const NmMap *m, const char *name,
             *out_size = t->raw_size;
             return 0;
         }
-        /* zstd 解压 */
         uint8_t *buf = malloc(t->raw_size ? t->raw_size : 1);
-        size_t decomp_sz = ZSTD_decompress(buf, t->raw_size, src, src_avail);
-        if (ZSTD_isError(decomp_sz)) { free(buf); return -1; }
+        if (!buf) return -1;
+        size_t decomp_sz = ZSTD_decompress(buf, t->raw_size, src, frame_sz);
+        if (ZSTD_isError(decomp_sz)) {
+            free(buf);
+            return -1;
+        }
         *out_data = buf;
         *out_size = (uint32_t)decomp_sz;
         return 0;
@@ -297,9 +330,8 @@ void nm_close(NmMap *m)
     free(m->disp_toc);
     m->disp_toc = NULL;
     if (m->mmap) {
-        /* sk_mmap_file 的释放——用 munmap 或 UnmapViewOfFile */
 #ifdef _WIN32
-        /* sk_mmap_file 在 Windows 用 CreateFileMapping，这里不直接释放（简化：进程退出自动回收） */
+        /* sk_mmap_file 在 Windows 用 CreateFileMapping，进程退出自动回收 */
 #else
         munmap(m->mmap, m->mmap_sz);
 #endif
@@ -308,15 +340,13 @@ void nm_close(NmMap *m)
 }
 
 /* 2a：把 NmFile 内存块包装成 NMBinFile（mapped=0, malloc 模式）
- * 所有权转移：NmFile.data 指针给 NMBinFile.data，NmFile.data 置 NULL 防止 double-free
- * rec_size: 每条记录字节数（nodes=20, edges=18, osm_ids=8） */
+ * 所有权转移：NmFile.data 指针给 NMBinFile.data，NmFile.data 置 NULL 防止 double-free */
 int nm_wrap_to_nmbin(const NmFile *nf, uint32_t kind, uint32_t rec_size,
                      NMBinFile *out)
 {
     if (!nf || !nf->data || !out) return -1;
     memset(out, 0, sizeof(*out));
 
-    /* header */
     memcpy(out->hdr.magic, "NMBIN", 5);
     out->hdr.version    = 1;
     out->hdr.kind       = kind;
@@ -324,10 +354,9 @@ int nm_wrap_to_nmbin(const NmFile *nf, uint32_t kind, uint32_t rec_size,
     out->hdr.rec_count  = (uint64_t)nf->size / rec_size;
     out->hdr.payload_bytes = nf->size;
 
-    /* data 直接接管 NmFile.data 指针（所有权转移） */
     out->data      = nf->data;
     out->data_len  = nf->size;
-    out->mapped    = 0;   /* malloc 模式 */
+    out->mapped    = 0;
     out->mmap_base = NULL;
 
     return 0;
