@@ -186,19 +186,19 @@ int32_t  sk_get_i32(const uint8_t *p);
 uint64_t sk_get_u64(const uint8_t *p);
 
 /* 各文件记录布局（也写进文件头，这里只是建图时的常量） */
-#define SK_NODE_BYTES 28
+/* v4：osm_id 从 nodes.bin 拆出到独立 osm_ids.bin，SK_NODE_BYTES 28→20 */
+#define SK_NODE_BYTES 20
 #define SK_EDGE_BYTES 18
 #define SK_RESTR_BYTES 20
 #define SK_OSMID_BYTES 8
 
-/* nodes.bin 记录字段偏移 */
+/* nodes.bin 记录字段偏移（v4：删 osm_id，class_mask 前移） */
 #define NF_LAT        0    /* i32  1e-7 度 */
 #define NF_LON        4    /* i32 */
 #define NF_EDGE_BEGIN 8    /* u32  CSR 起始下标 */
 #define NF_EDGE_COUNT 12   /* u16 */
 #define NF_NODE_FLAGS 14   /* u16 */
-#define NF_OSM_ID     16   /* u64 */
-#define NF_CLASS_MASK 24   /* u32  经过该节点的道路等级位掩码 */
+#define NF_CLASS_MASK 16   /* u32  经过该节点的道路等级位掩码 */
 
 /* edges.bin 记录字段偏移 */
 #define EF_TO        0    /* u32  目标节点内部下标 */

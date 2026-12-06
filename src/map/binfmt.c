@@ -130,7 +130,6 @@ static const NMBinField k_f_nodes[] = {
     SKF("edge_begin", NF_EDGE_BEGIN, NMT_U32, 4),
     SKF("edge_count", NF_EDGE_COUNT, NMT_U16, 2),
     SKF("node_flags", NF_NODE_FLAGS, NMT_U16, 2),
-    SKF("osm_id",     NF_OSM_ID,     NMT_U64, 8),
     SKF("class_mask", NF_CLASS_MASK, NMT_U32, 4),
 };
 static const NMBinField k_f_edges[] = {

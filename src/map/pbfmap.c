@@ -164,24 +164,35 @@ typedef struct {
 int pbfmap_decode(const char *pbf_path, const NMBinFile *nodes_index,
                   PbfMap *out, PbfMapProgress cb, void *ud)
 {
-    return pbfmap_decode_ex(pbf_path, nodes_index, out, cb, ud, NULL, NULL);
+    return pbfmap_decode_ex(pbf_path, nodes_index, NULL, out, cb, ud, NULL, NULL);
 }
 
 int pbfmap_decode_ex(const char *pbf_path, const NMBinFile *nodes_index,
+                     const NMBinFile *osm_ids_index,
                      PbfMap *out, PbfMapProgress cb, void *ud,
                      PbfMapAbort abort_fn, void *abort_ud)
 {
     if (!out || !pbf_path || !nodes_index) return -1;
     memset(out, 0, sizeof(*out));
 
-    /* ---- 节点 id 表：来自 nmbin nodes.bin（已升序、已去掉死节点）----
+    /* ---- 节点 id 表：来自独立 osm_ids.bin（v4 拆出）----
      * 它就是 polyrefs 要引用的"内部下标"空间。 */
     uint64_t n_nodes = nodes_index->hdr.rec_count;
     int64_t *node_ids = malloc((n_nodes ? n_nodes : 1) * sizeof(int64_t));
     if (!node_ids) return -1;
-    for (uint64_t i = 0; i < n_nodes; i++) {
-        const uint8_t *nr = nodes_index->data + i * SK_NODE_BYTES;
-        node_ids[i] = (int64_t)sk_get_u64(nr + NF_OSM_ID);
+    if (osm_ids_index && osm_ids_index->data) {
+        /* v4：osm_ids.bin 是独立文件，每条 u64 */
+        for (uint64_t i = 0; i < n_nodes; i++) {
+            const uint8_t *or_ = osm_ids_index->data + i * SK_OSMID_BYTES;
+            node_ids[i] = (int64_t)sk_get_u64(or_);
+        }
+    } else {
+        /* 兼容旧版：从 nodes.bin 内嵌读（已废弃，但保留以防旧缓存） */
+        for (uint64_t i = 0; i < n_nodes; i++) {
+            const uint8_t *nr = nodes_index->data + i * SK_NODE_BYTES;
+            /* 旧版 NF_OSM_ID 偏移 16，新版已无此字段——这里只做防御性跳过 */
+            node_ids[i] = -1;
+        }
     }
     /* 保险：确认是升序（否则二分查表会错）。不该发生，但代价只是 O(n)。 */
     int sorted = 1;

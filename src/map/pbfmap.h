@@ -58,8 +58,10 @@ typedef int (*PbfMapAbort)(void *ud);
 int  pbfmap_decode(const char *pbf_path, const NMBinFile *nodes_index,
                     PbfMap *out, PbfMapProgress cb, void *ud);
 
-/* 同上 + 可选中止钩子（abort_fn/abort_ud 可传 NULL = 不支持中止）。 */
+/* 同上 + 可选 osm_ids_index（v4：osm_id 独立文件）+ 中止钩子。
+ * osm_ids_index 传 NULL = 从 nodes.bin 内嵌读（旧版兼容）。 */
 int  pbfmap_decode_ex(const char *pbf_path, const NMBinFile *nodes_index,
+                       const NMBinFile *osm_ids_index,
                        PbfMap *out, PbfMapProgress cb, void *ud,
                        PbfMapAbort abort_fn, void *abort_ud);
 

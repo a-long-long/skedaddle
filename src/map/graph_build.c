@@ -894,7 +894,6 @@ static int write_nodes(Graph *g, const char *path, const char *src)
     nmbin_add_field(w, "edge_begin",  NF_EDGE_BEGIN, NMT_U32, 4);
     nmbin_add_field(w, "edge_count",  NF_EDGE_COUNT, NMT_U16, 2);
     nmbin_add_field(w, "node_flags",  NF_NODE_FLAGS, NMT_U16, 2);
-    nmbin_add_field(w, "osm_id",      NF_OSM_ID,     NMT_U64, 8);
     nmbin_add_field(w, "class_mask",  NF_CLASS_MASK, NMT_U32, 4);
 
     uint8_t rec[SK_NODE_BYTES];
@@ -911,10 +910,31 @@ static int write_nodes(Graph *g, const char *path, const char *src)
             sk_put_u32(rec + NF_EDGE_BEGIN, g->node_edge_begin[i + k]);
             sk_put_u16(rec + NF_EDGE_COUNT, g->node_edge_count[i + k]);
             sk_put_u16(rec + NF_NODE_FLAGS, (uint16_t)g->node_flags[i + k]);
-            sk_put_u64(rec + NF_OSM_ID,     (uint64_t)g->osm_id[i + k]);
             sk_put_u32(rec + NF_CLASS_MASK, g->node_class_mask[i + k]);
             memcpy(bulk + k * SK_NODE_BYTES, rec, SK_NODE_BYTES);
         }
+        if (nmbin_write_records(w, bulk, n) != 0) { free(bulk); nmbin_abort(w); return -1; }
+        i += n;
+    }
+    free(bulk);
+    return nmbin_finalize(w);
+}
+
+/* v4：osm_id 拆到独立文件 osm_ids.bin（u64 数组，按节点下标） */
+static int write_osm_ids(Graph *g, const char *path, const char *src)
+{
+    NMBinWriter *w = nmbin_create(path, NMBIN_KIND_NODES, SK_OSMID_BYTES, src);
+    if (!w) return -1;
+    nmbin_add_field(w, "osm_id", 0, NMT_U64, 8);
+
+    const size_t CHUNK = 8192;
+    uint8_t *bulk = malloc(CHUNK * SK_OSMID_BYTES);
+    if (!bulk) { nmbin_abort(w); return -1; }
+    size_t i = 0;
+    while (i < g->n_ids) {
+        size_t n = g->n_ids - i < CHUNK ? g->n_ids - i : CHUNK;
+        for (size_t k = 0; k < n; k++)
+            sk_put_u64(bulk + k * SK_OSMID_BYTES, (uint64_t)g->osm_id[i + k]);
         if (nmbin_write_records(w, bulk, n) != 0) { free(bulk); nmbin_abort(w); return -1; }
         i += n;
     }
@@ -1592,6 +1612,7 @@ int graph_build(const char *pbf_path, const char *out_dir, GraphBuildStats *st)
     const char *src = strrchr(pbf_path, '/') ? strrchr(pbf_path, '/') + 1 : pbf_path;
 #define OUTF(p, name) (snprintf(p, sizeof(p), "%s/%s", out_dir, name), (const char *)(p))
     if (write_nodes(&g, OUTF(path, "nodes.bin"), src) != 0) { rc = -1; goto done; }
+    if (write_osm_ids(&g, OUTF(path, "osm_ids.bin"), src) != 0) { rc = -1; goto done; }
     if (write_edges(&g, OUTF(path, "edges.bin"), src) != 0) { rc = -1; goto done; }
     if (write_names(&g, OUTF(path, "names.bin"), src) != 0) { rc = -1; goto done; }
     /* 车道指示是可选的：写不出来（比如磁盘满）不该让整省建图失败 */

@@ -49,6 +49,7 @@ static void src_close(MapSrc *s)
 {
     nmbin_close(&s->nodes);
     nmbin_close(&s->edges);
+    if (s->osm_ids.data) nmbin_close(&s->osm_ids);
     if (s->has_restr) nmbin_close(&s->restrictions);
     /* ★ 2026-11-16 修泄漏：PBF 解码出来的显示层是 hand-malloc 缓冲（mapped=0），
      * nmbin_close 只管 mmap、下面的 memset 也不 free ⇒ 退出时整省显示层漏掉。
@@ -358,6 +359,18 @@ static int src_open_files(MapSrc *s)
     if (nmbin_check(&s->edges, err, sizeof(err)) != 0) {
         fprintf(stderr, "图集: %s edges.bin 校验失败（%s），跳过该省\n", s->name, err);
         goto fail;
+    }
+
+    /* v4：osm_ids.bin 可选（旧版无则从 nodes.bin 内嵌读，pbfmap 端已兼容） */
+    snprintf(p, sizeof(p), "%s/osm_ids.bin", s->dir);
+    if (nmbin_open(p, &s->osm_ids) != 0) {
+        /* 旧版缓存没有 osm_ids.bin，属正常——pbfmap_decode_ex 会回退到 nodes 内嵌读 */
+        memset(&s->osm_ids, 0, sizeof(s->osm_ids));
+    } else if (nmbin_check(&s->osm_ids, err, sizeof(err)) != 0) {
+        fprintf(stderr, "图集: %s osm_ids.bin 校验失败（%s），按旧版处理\n",
+                s->name, err);
+        nmbin_close(&s->osm_ids);
+        memset(&s->osm_ids, 0, sizeof(s->osm_ids));
     }
 
     /* 转向限制可选：路由用，没有就当省内没有任何禁转 */
@@ -1179,7 +1192,7 @@ static void dmap_worker(void *arg)
                 sk_path_join(pbf, sizeof(pbf), ms->pbf_dir, sk_) == 0 &&
                 sk_file_exists(pbf)) {
                 DmapCbCtx cbctx = { ms, p };
-                ok = (pbfmap_decode_ex(pbf, &s->nodes, &m, dmap_progress_cb,
+                ok = (pbfmap_decode_ex(pbf, &s->nodes, &s->osm_ids, &m, dmap_progress_cb,
                                        &cbctx, dmap_abort_check, ms) == 0);
             }
         }

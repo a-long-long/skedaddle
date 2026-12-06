@@ -23,6 +23,7 @@ typedef struct {
     char      name[64];      /* 目录名（省名） */
     char      dir[4096];     /* 省目录绝对路径：派生文件（rev.bin 等）要按它找 */
     NMBinFile nodes, edges;
+    NMBinFile osm_ids;                  /* v4：osm_id 独立文件（可选，旧版无则从 nodes 内嵌读） */
     NMBinFile restrictions;             /* 转向限制（可选，阶段 8 路由用） */
     int       has_restr;
     NMBinFile lines, areas, polyrefs;   /* 显示层三要素缓冲：disp tile 拼接或 PBF

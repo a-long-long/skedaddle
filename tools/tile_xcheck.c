@@ -57,7 +57,7 @@ static void collect(const MapSrc *s, uint32_t from, uint32_t edge, void *ud)
     e.key    = coord_key_e7(sk_get_i32(nr + NF_LAT), sk_get_i32(nr + NF_LON));
     e.prov   = prov;
     e.node   = from;
-    e.osm_id = sk_get_u64(nr + NF_OSM_ID);
+    e.osm_id = (s->osm_ids.data) ? sk_get_u64(s->osm_ids.data + (uint64_t)from * SK_OSMID_BYTES) : 0;
     ev_push(c->ev, e);
     (void)edge;
 }
