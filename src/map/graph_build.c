@@ -1581,11 +1581,12 @@ int graph_build(const char *pbf_path, const char *out_dir, GraphBuildStats *st)
     if (build_edges(&g) != 0) { rc = -1; goto done; }
     if (resolve_restrictions(&g) != 0) { rc = -1; goto done; }
 
-    /* ★ Morton 重排：节点按空间 Z-order 排序，zstd 压缩率自然提升。
-     *   必须在所有 write_* 之前完成——后续 edges/restrictions/edgelist
-     *   全部用 g.old2new 重映射节点下标。 */
-    g.old2new = morton_reorder_nodes(&g);
-    if (!g.old2new) { rc = -1; goto done; }
+    /* ★ Morton 重排：节点按空间 Z-order 排序。
+     *   实测澳门数据：Morton 排序后 nodes.bin 反而大 10%（原有 way 顺序
+     *   已经保证了局部相似性，Morton 打散后 zstd 压缩率反而下降）。
+     *   默认关闭，保留函数备用。 */
+    /* g.old2new = morton_reorder_nodes(&g); */
+    g.old2new = NULL;
 
     char path[4096];
     const char *src = strrchr(pbf_path, '/') ? strrchr(pbf_path, '/') + 1 : pbf_path;
