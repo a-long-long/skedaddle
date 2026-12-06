@@ -89,6 +89,7 @@ typedef struct {
     uint32_t *node_class_mask;
     uint8_t  *node_flags;
     uint32_t *csr_of;            /* 原边序 → CSR 边序 */
+    uint32_t *old2new;           /* ★ Morton 重排后的旧行号→新行号映射 */
 
     StrPool  *names;
     StrPool  *lane_names;        /* 车道转向串池（lanes.bin 的字符串区） */
@@ -775,6 +776,115 @@ oom:
 /* ------------------------------------------------------------------ */
 /* 落盘                                                               */
 /* ------------------------------------------------------------------ */
+
+/* ★ Morton（Z-order）重排：
+ *   把 lat/lon e7 交织成 64bit 整数，按 Morton 排序后相邻点空间上相近，
+ *   zstd 压缩率自然提升（相邻坐标字节相似性高）。
+ *   生成 old→new 映射表，edges/restrictions/edgelist 写出时全部重映射节点下标。 */
+
+/* 32bit 整数位交织成 64bit Morton 码 */
+static uint64_t morton_interleave(uint32_t x, uint32_t y)
+{
+    uint64_t r = 0;
+    for (int i = 0; i < 32; i++) {
+        r |= (uint64_t)((x >> i) & 1) << (2 * i);
+        r |= (uint64_t)((y >> i) & 1) << (2 * i + 1);
+    }
+    return r;
+}
+
+/* lat/lon e7 → Morton 码。把有符号 e7 转无符号（偏移中点）。 */
+static uint64_t morton_of_latlon(int32_t lat_e7, int32_t lon_e7)
+{
+    uint32_t ux = (uint32_t)(lon_e7 + 1800000000);   /* lon -180..180 → 0..3.6e9 */
+    uint32_t uy = (uint32_t)(lat_e7 +  900000000);   /* lat -90..90  → 0..1.8e9 */
+    return morton_interleave(ux, uy);
+}
+
+typedef struct { uint64_t morton; size_t old_idx; } MortonEntry;
+
+static int morton_cmp(const void *a, const void *b)
+{
+    const MortonEntry *ea = (const MortonEntry *)a;
+    const MortonEntry *eb = (const MortonEntry *)b;
+    if (ea->morton < eb->morton) return -1;
+    if (ea->morton > eb->morton) return 1;
+    return 0;
+}
+
+/* 对 g 的节点数组做 Morton 重排，返回 old→new 映射表（malloc），调用端 free。
+ * 返回 NULL = 失败（但 g 状态未定义）。 */
+static uint32_t *morton_reorder_nodes(Graph *g)
+{
+    size_t n = g->n_ids;
+    if (n == 0) return calloc(1, sizeof(uint32_t));
+
+    MortonEntry *entries = malloc(n * sizeof(MortonEntry));
+    if (!entries) return NULL;
+    for (size_t i = 0; i < n; i++) {
+        entries[i].old_idx = i;
+        entries[i].morton = morton_of_latlon(g->lat[i], g->lon[i]);
+    }
+    qsort(entries, n, sizeof(MortonEntry), morton_cmp);
+
+    /* 生成 old→new 映射表 */
+    uint32_t *old2new = malloc(n * sizeof(uint32_t));
+    if (!old2new) { free(entries); return NULL; }
+    for (size_t new_idx = 0; new_idx < n; new_idx++) {
+        old2new[entries[new_idx].old_idx] = (uint32_t)new_idx;
+    }
+
+    /* 按 Morton 顺序重排所有节点数组 */
+    int32_t  *new_lat  = malloc(n * sizeof(int32_t));
+    int32_t  *new_lon  = malloc(n * sizeof(int32_t));
+    int64_t  *new_osm  = malloc(n * sizeof(int64_t));
+    uint32_t *new_begin = calloc(n + 1, sizeof(uint32_t));
+    uint16_t *new_count = malloc(n * sizeof(uint16_t));
+    uint32_t *new_cls   = malloc(n * sizeof(uint32_t));
+    uint8_t  *new_flags = malloc(n * sizeof(uint8_t));
+    if (!new_lat || !new_lon || !new_osm || !new_begin || !new_count || !new_cls || !new_flags) {
+        free(new_lat); free(new_lon); free(new_osm); free(new_begin);
+        free(new_count); free(new_cls); free(new_flags);
+        free(old2new); free(entries);
+        return NULL;
+    }
+
+    for (size_t new_idx = 0; new_idx < n; new_idx++) {
+        size_t old = entries[new_idx].old_idx;
+        new_lat[new_idx]   = g->lat[old];
+        new_lon[new_idx]   = g->lon[old];
+        new_osm[new_idx]   = g->osm_id[old];
+        new_count[new_idx] = g->node_edge_count[old];
+        new_cls[new_idx]   = g->node_class_mask[old];
+        new_flags[new_idx] = g->node_flags[old];
+    }
+
+    /* ★ CSR 索引重建：
+     *   原来 node_edge_begin[i] 是"旧行号 i 的边在 edges.bin 里的起始位置"。
+     *   Morton 排序后，新行号 new_idx 对应旧行号 old = entries[new_idx].old_idx，
+     *   所以 new_begin[new_idx] = old_begin[old]。 */
+    for (size_t new_idx = 0; new_idx < n; new_idx++) {
+        size_t old = entries[new_idx].old_idx;
+        new_begin[new_idx] = g->node_edge_begin[old];
+    }
+    new_begin[n] = g->node_edge_begin[n];   /* 末尾哨兵 */
+
+    /* 替换 g 的数组 */
+    free(g->lat); free(g->lon); free(g->osm_id);
+    free(g->node_edge_begin); free(g->node_edge_count);
+    free(g->node_class_mask); free(g->node_flags);
+    g->lat = new_lat;
+    g->lon = new_lon;
+    g->osm_id = new_osm;
+    g->node_edge_begin = new_begin;
+    g->node_edge_count = new_count;
+    g->node_class_mask = new_cls;
+    g->node_flags = new_flags;
+
+    free(entries);
+    return old2new;   /* 调用端用它重映射 edges/restrictions/edgelist */
+}
+
 static int write_nodes(Graph *g, const char *path, const char *src)
 {
     NMBinWriter *w = nmbin_create(path, NMBIN_KIND_NODES, SK_NODE_BYTES, src);
@@ -843,7 +953,9 @@ static int write_edges(Graph *g, const char *path, const char *src)
     uint8_t rec[SK_EDGE_BYTES];
     for (size_t i = 0; i < ne; i++) {
         memset(rec, 0, sizeof(rec));
-        sk_put_u32(rec + EF_TO,      eto[i]);
+        /* ★ Morton 重排：EF_TO 从旧行号转新行号 */
+        uint32_t to_new = g->old2new ? g->old2new[eto[i]] : eto[i];
+        sk_put_u32(rec + EF_TO,      to_new);
         sk_put_u32(rec + EF_DIST_CM, eds[i]);
         sk_put_u32(rec + EF_NAME_ID, enm[i]);
         sk_put_u16(rec + EF_FLAGS,   efl[i]);
@@ -940,7 +1052,24 @@ static int write_restrictions(Graph *g, const char *path, const char *src)
     nmbin_add_field(w, "kind",      RF_KIND,      NMT_U8,  1);
     nmbin_add_field(w, "dirmask",   RF_DIRMASK,   NMT_U8,  1);
     size_t n = g->out_restr.n / SK_RESTR_BYTES;
-    if (n && nmbin_write_records(w, g->out_restr.p, n) != 0) { nmbin_abort(w); return -1; }
+
+    /* ★ Morton 重排：via_node 从旧行号转新行号 */
+    uint8_t *restr_buf = NULL;
+    const uint8_t *src_ptr = (const uint8_t *)g->out_restr.p;
+    if (g->old2new && n > 0) {
+        restr_buf = malloc(g->out_restr.n);
+        if (!restr_buf) { nmbin_abort(w); return -1; }
+        memcpy(restr_buf, g->out_restr.p, g->out_restr.n);
+        for (size_t i = 0; i < n; i++) {
+            uint8_t *rec = restr_buf + i * SK_RESTR_BYTES;
+            uint32_t via = sk_get_u32(rec + RF_VIA_NODE);
+            sk_put_u32(rec + RF_VIA_NODE, g->old2new[via]);
+        }
+        src_ptr = restr_buf;
+    }
+
+    if (n && nmbin_write_records(w, src_ptr, n) != 0) { free(restr_buf); nmbin_abort(w); return -1; }
+    free(restr_buf);
     return nmbin_finalize(w);
 }
 
@@ -1342,17 +1471,20 @@ static int write_spatial_index(Graph *g, const char *dir, const char *src)
             for (uint32_t x = ax; x <= bx; x++) {
                 size_t t = ((size_t)(y - miny) * nx) + (x - minx);
                 uint8_t *rec = xl + (size_t)off[t] * SK_XL2_BYTES;
-                uint32_t to = sk_get_u32((const uint8_t *)g->e_to.p + i * 4);
-                sk_put_i32(rec + XL2_FROM_LAT, g->lat[ef[i]]);
-                sk_put_i32(rec + XL2_FROM_LON, g->lon[ef[i]]);
-                sk_put_i32(rec + XL2_TO_LAT,   g->lat[to]);
-                sk_put_i32(rec + XL2_TO_LON,   g->lon[to]);
+                uint32_t to_old = sk_get_u32((const uint8_t *)g->e_to.p + i * 4);
+                /* ★ Morton 重排：旧行号 → 新行号，用新行号索引 g->lat/lon */
+                uint32_t from_new = g->old2new ? g->old2new[ef[i]] : ef[i];
+                uint32_t to_new   = g->old2new ? g->old2new[to_old] : to_old;
+                sk_put_i32(rec + XL2_FROM_LAT, g->lat[from_new]);
+                sk_put_i32(rec + XL2_FROM_LON, g->lon[from_new]);
+                sk_put_i32(rec + XL2_TO_LAT,   g->lat[to_new]);
+                sk_put_i32(rec + XL2_TO_LON,   g->lon[to_new]);
                 sk_put_u16(rec + XL2_FLAGS,
                            sk_get_u16((const uint8_t *)g->e_flags.p + i * 2));
                 rec[XL2_CLS] = ((const uint8_t *)g->e_cls.p)[i];
                 rec[XL2_PAD] = 0;
                 sk_put_u32(rec + XL2_EDGE, csr[i]);
-                sk_put_u32(rec + XL2_NODE, ef[i]);
+                sk_put_u32(rec + XL2_NODE, from_new);   /* ★ 存新行号 */
                 off[t]++;
             }
     }
@@ -1421,6 +1553,7 @@ static void graph_free(Graph *g)
     free(g->ids); free(g->lat); free(g->lon); free(g->osm_id);
     free(g->node_edge_begin); free(g->node_edge_count);
     free(g->node_class_mask); free(g->node_flags); free(g->csr_of);
+    free(g->old2new);
     sp_destroy(g->names);
     sp_destroy(g->lane_names);
 }
@@ -1447,6 +1580,12 @@ int graph_build(const char *pbf_path, const char *out_dir, GraphBuildStats *st)
     compact_nodes(&g);
     if (build_edges(&g) != 0) { rc = -1; goto done; }
     if (resolve_restrictions(&g) != 0) { rc = -1; goto done; }
+
+    /* ★ Morton 重排：节点按空间 Z-order 排序，zstd 压缩率自然提升。
+     *   必须在所有 write_* 之前完成——后续 edges/restrictions/edgelist
+     *   全部用 g.old2new 重映射节点下标。 */
+    g.old2new = morton_reorder_nodes(&g);
+    if (!g.old2new) { rc = -1; goto done; }
 
     char path[4096];
     const char *src = strrchr(pbf_path, '/') ? strrchr(pbf_path, '/') + 1 : pbf_path;
