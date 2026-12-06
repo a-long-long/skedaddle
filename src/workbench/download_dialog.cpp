@@ -139,7 +139,8 @@ QVector<GeoRegion> DownloadDialog::buildRegions() const
      * ★ 这些 slug 必须与 map/coverage.c 的 canonical id 一致：
      *   西藏 = xizang、香港 = hongkong；旧目录名由 coverage.c 做别名归一。 */
     QVector<GeoRegion> cn;
-    cn << leaf(i18n_tr("北京"), "asia/china/beijing")
+    cn << leaf(i18n_tr("中国（全国）"), "asia/china")
+       << leaf(i18n_tr("北京"), "asia/china/beijing")
        << leaf(i18n_tr("天津"), "asia/china/tianjin")
        << leaf(i18n_tr("河北"), "asia/china/hebei")
        << leaf(i18n_tr("山西"), "asia/china/shanxi")
@@ -175,8 +176,7 @@ QVector<GeoRegion> DownloadDialog::buildRegions() const
        << leaf(i18n_tr("台湾"), "asia/china/taiwan");
 
     QVector<GeoRegion> asia;
-    asia << leaf(i18n_tr("中国（全国）"), "asia/china")
-          << branch(i18n_tr("中国·省级"), cn)
+    asia << branch(i18n_tr("中国"), cn)
           << leaf(i18n_tr("日本"), "asia/japan")
           << leaf(i18n_tr("韩国"), "asia/south-korea")
           << leaf(i18n_tr("朝鲜"), "asia/north-korea")
@@ -266,7 +266,6 @@ QVector<GeoRegion> DownloadDialog::buildRegions() const
             << leaf(i18n_tr("保加利亚"), "europe/bulgaria")
             << leaf(i18n_tr("希腊"), "europe/greece")
             << leaf(i18n_tr("塞浦路斯"), "europe/cyprus")
-            << leaf(i18n_tr("俄罗斯（欧洲部分）"), "europe/russia")
             << leaf(i18n_tr("乌克兰"), "europe/ukraine")
             << leaf(i18n_tr("白俄罗斯"), "europe/belarus");
 
@@ -343,13 +342,33 @@ QVector<GeoRegion> DownloadDialog::buildRegions() const
             << leaf(i18n_tr("巴布亚新几内亚"), "australia/papua-new-guinea")
             << leaf(i18n_tr("斐济"), "australia/fiji");
 
+    QVector<GeoRegion> centralamerica;
+    centralamerica << leaf(i18n_tr("危地马拉"), "central-america/guatemala")
+                   << leaf(i18n_tr("洪都拉斯"), "central-america/honduras")
+                   << leaf(i18n_tr("尼加拉瓜"), "central-america/nicaragua")
+                   << leaf(i18n_tr("哥斯达黎加"), "central-america/costa-rica")
+                   << leaf(i18n_tr("巴拿马"), "central-america/panama")
+                   << leaf(i18n_tr("古巴"), "central-america/cuba")
+                   << leaf(i18n_tr("多米尼加"), "central-america/dominican-republic")
+                   << leaf(i18n_tr("海地"), "central-america/haiti")
+                   << leaf(i18n_tr("牙买加"), "central-america/jamaica")
+                   << leaf(i18n_tr("巴哈马"), "central-america/bahamas")
+                   << leaf(i18n_tr("特立尼达和多巴哥"), "central-america/trinidad-and-tobago")
+                   << leaf(i18n_tr("巴巴多斯"), "central-america/barbados");
+
+    QVector<GeoRegion> russia;
+    russia << leaf(i18n_tr("俄罗斯（欧洲部分）"), "europe/russia")
+           << leaf(i18n_tr("俄罗斯（亚洲部分）"), "asia/russia");
+
     QVector<GeoRegion> root;
     root << branch(i18n_tr("亚洲"), asia)
          << branch(i18n_tr("欧洲"), europe)
          << branch(i18n_tr("非洲"), africa)
          << branch(i18n_tr("北美洲"), namerica)
+         << branch(i18n_tr("中美洲"), centralamerica)
          << branch(i18n_tr("南美洲"), samerica)
-         << branch(i18n_tr("大洋洲"), oceania);
+         << branch(i18n_tr("大洋洲"), oceania)
+         << branch(i18n_tr("俄罗斯"), russia);
     return root;
 }
 
