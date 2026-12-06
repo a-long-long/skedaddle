@@ -191,6 +191,7 @@ set(SEARCH_SRCS
     src/search/history.c)
 set(RENDER_SRCS
     src/render/paint.c
+    src/render/paint_terrain.c
     src/render/raster.c
     src/render/band.c
     src/render/navdraw.c
@@ -489,6 +490,10 @@ sk_link_tool(skedaddle_pbf_info)
 # 零外部依赖（无 GDAL），直接读原始大端 int16 .hgt。
 add_executable(skedaddle_gen_contours tools/gen_contours.c)
 sk_link_tool(skedaddle_gen_contours skedaddle_map)
+# 地形栅格生成工具：从 SRTM .hgt 生成 hillshade(山体阴影)/slope(坡度) 灰度栅格。
+# Zevenbergen-Thorne 3x3 差分算坡度坡向，纯 CPU，无需 GPU。产物为 .terr 裸栅格。
+add_executable(skedaddle_gen_terrain tools/gen_terrain.c)
+target_link_libraries(skedaddle_gen_terrain PRIVATE m)
 # 等高线「加载 + 绘制」判据：用生产 nmbin_open / paint_contours 数非背景像素。
 # 与 scripts/contour_chain_check.py 配合，合成 DEM 即可验完整链路，无需真实 SRTM。
 add_executable(skedaddle_contour_render_check tools/contour_render_check.c)

@@ -7,6 +7,7 @@
 
 #include "ui/voice_wire.h"
 #include "render/paint.h"
+#include "render/paint_terrain.h"
 #include "render/reference_map.h"
 #include "render/navdraw.h"
 #include "ui/chrome.h"
@@ -122,6 +123,24 @@ int app_init(App *a, const char *graph_dir, int w, int h,
        scripts/sync_maps.sh 完全一致（见 map/autobuild.h）。 */
     if (mapset_load_repair(&a->ms, graph_dir, ab, NULL) != 0) return -1;
     mapset_totals(&a->ms, &a->total_nodes, &a->total_edges);
+
+    /* 地形栅格（.terr）：从图集根目录下的 terrain/ 子目录加载。
+     * 该目录不存在或为空时，terrain=NULL、show_terrain 不生效——
+     * 没有地形瓦片的用户零负担（paint_terrain 对 NULL 直接返回）。 */
+    a->terrain = NULL;
+    a->show_terrain = 0;
+    {
+        char tdir[1024];
+        snprintf(tdir, sizeof(tdir), "%s/terrain", graph_dir ? graph_dir : "");
+        TerrainSet *ts = (TerrainSet *)malloc(sizeof(TerrainSet));
+        if (ts && terrain_load_dir(ts, tdir) == 0 && ts->ntiles > 0) {
+            a->terrain = ts;
+            a->show_terrain = 1;
+            fprintf(stderr, "地形栅格: 从 %s 加载 %d 张瓦片\n", tdir, ts->ntiles);
+        } else {
+            free(ts);
+        }
+    }
 
     /* 记下图集根目录与自愈选项，供 app_reload_maps 在"下载新省后"重扫使用
      * （否则 reload 时既不知道去哪扫、也不知道要不要现场重建）。 */
@@ -430,6 +449,7 @@ void app_shutdown(App *a)
     }
     dedup_free(&a->dd);
     label_cache_free(&a->places);
+    if (a->terrain) { terrain_free(a->terrain); free(a->terrain); a->terrain = NULL; }
     search_close(a->sdb);
     /* 用户轨迹/收藏：先关库再放内存（库里内容退出前都已同步写入了——
        导入/收藏/删除都是即时写库，不存在"待落盘"状态）。 */
@@ -1538,6 +1558,11 @@ static void paint_frame(Raster *rs, App *a, PaintStats *st)
     ts0 = sk_now_ms();
     paint_background(rs, a->view.w, a->view.h);
     TICK(ms_bg);
+
+    /* 地形底纹（hillshade / slope .terr 栅格）：画在背景之上、所有矢量要素之下。
+     * 没有地形瓦片（a->terrain==NULL）时这层完全跳过，零开销。 */
+    if (a->show_terrain && a->terrain)
+        paint_terrain(rs, &a->view, a->terrain);
 
     double vb[4];
     mv_visible_bbox(&a->view, vb);

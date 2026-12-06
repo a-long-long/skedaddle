@@ -22,6 +22,7 @@
 
 /* 设置持久化（完整设置系统）：前向声明，避免 window.h 直接依赖 settings 头。 */
 typedef struct Settings Settings;
+typedef struct TerrainSet TerrainSet;   /* 地形栅格瓦片集（paint_terrain.h） */
 
 /* 选点：用户点下去的位置 + 吸附到路网之后的位置（吸附由后台算路线程做）。 */
 typedef struct {
@@ -239,6 +240,8 @@ typedef struct {
     int           poi_source;      /* POI 来源：0=地图自带（缺省） 1=外部 poi_ext.csv */
     int           show_labels;     /* 地名标注开关 */
     int           show_contours;   /* 等高线开关（SRTM 生成，受『视图』菜单 / O 键控制） */
+    int           show_terrain;    /* 地形底纹开关（.terr 栅格，hillshade/slope 叠加） */
+    TerrainSet   *terrain;         /* 已加载的地形栅格（NULL=未加载） */
     int           grid_subdiv;     /* 坐标网细分刻度线开关（每格 5 等分；受『设置』菜单控制，随网格开关生效） */
     int           settings_open;   /* 设置面板是否展开（C 核心自绘；Qt 前端的开关在『设置』菜单里） */
     int           settings_row;    /* 面板命中行：>=0 schema 下标，-1 关闭，-2 重置全部 */
