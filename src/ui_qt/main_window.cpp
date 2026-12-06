@@ -15,6 +15,7 @@
 #include "nmea_source.h"           /* 外部定位信号源（NMEA over TCP/UDP/串口） */
 #include <QMessageBox>
 #include <QProcess>      /* startDetached 拉起 workbench */
+#include <QProcessEnvironment> /* 显式设 PATH 让 workbench 找到 Qt DLL */
 #include <QFileInfo>      /* 检查 workbench.exe 是否存在 */
 #include <QCoreApplication> /* applicationDirPath */
 #include <QLocale>       /* 探测系统区域/语言（跨平台，无需 Win32 ifdef） */
@@ -867,11 +868,25 @@ void MainWindow::showDownloadDialog()
 {
     /* 下载功能已迁到独立的 skedaddle_workbench.exe（地图加工）。
      * 用户点"地图加工…"菜单时，直接拉起 workbench 子进程（detached），
-     * 父子进程分离——关掉 workbench 不影响 skedaddle 本体。 */
+     * 父子进程分离——关掉 workbench 不影响 skedaddle 本体。
+     *
+     * ★ 显式设 PATH：workbench.exe 被 detached 拉起时不继承 skedaddle 的
+     *   启动环境，Qt DLL / sqlite / protobuf 找不到会 crash（0xC0000135/139）。
+     *   用 QProcess 对象启动（detach 后 QProcess 析构不杀子进程）。 */
     const QString exe = QCoreApplication::applicationDirPath()
                         + QStringLiteral("/skedaddle_workbench.exe");
     if (QFileInfo::exists(exe)) {
-        QProcess::startDetached(exe, QStringList());
+        QProcess *proc = new QProcess(this);
+        proc->setProgram(exe);
+        proc->setWorkingDirectory(QCoreApplication::applicationDirPath());
+        QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+        /* exe 同目录优先（Qt/protobuf/sqlite/zstd DLL 都在这） */
+        QString path = QCoreApplication::applicationDirPath()
+                       + QStringLiteral(";") + env.value(QStringLiteral("PATH"));
+        env.insert(QStringLiteral("PATH"), path);
+        proc->setProcessEnvironment(env);
+        proc->startDetached();
+        proc->deleteLater();
     } else {
         QMessageBox::information(this,
             QString::fromUtf8("地图加工"),
