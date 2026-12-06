@@ -866,8 +866,8 @@ void MainWindow::showDownloadDialog()
      * skedaddle 本体只负责"加载已生产好的产物"，不再内嵌下载对话框。
      * 用户点"下载地图"菜单或浏览到无图区时，弹窗提示去打开生产工作台。 */
     QMessageBox::information(this,
-        QString::fromUtf8("地图下载已迁移"),
-        QString::fromUtf8("请打开独立的「地图生产工作台」(skedaddle_workbench.exe)\n"
+        QString::fromUtf8("地图加工"),
+        QString::fromUtf8("请打开独立的「地图加工」工具 (skedaddle_workbench.exe)\n"
                           "在那里下载 pbf、转换 nmbin、生成等高线与地形栅格。\n\n"
                           "完成后回到 skedaddle 本体即可加载新地图。"));
 }

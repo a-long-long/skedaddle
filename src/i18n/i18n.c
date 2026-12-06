@@ -125,7 +125,7 @@ static const TrPair TR[] = {
     { "清除路线",   "Clear route" },
     { "缩放到路线", "Zoom to route" },
     { "跟随车头",   "Follow heading" },
-    { "下载地图…", "Download map…" },
+    { "地图加工…", "Map processing…" },
     { "退出",       "Quit" },
     { "模拟导航(&S)", "Simulate(&S)" },
     { "开始 / 停止", "Start / Stop" },

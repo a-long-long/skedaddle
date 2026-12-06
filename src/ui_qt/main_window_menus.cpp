@@ -77,7 +77,7 @@ void MainWindow::buildMenus()
            [this]() { app_nav_fit(m_a); m_a->need_redraw = 1; });
     addAct(m_menuMain, trc("跟随车头"), QKeySequence(Qt::Key_T), this,
            [this]() { app_nav_sim_follow(m_a); });
-    addAct(m_menuMain, trc("下载地图…"), QKeySequence(), this,
+    addAct(m_menuMain, trc("地图加工…"), QKeySequence(), this,
            [this]() { showDownloadDialog(); });
     m_menuMain->addSeparator();
     addAct(m_menuMain, trc("退出"), QKeySequence(Qt::CTRL | Qt::Key_Q), this,

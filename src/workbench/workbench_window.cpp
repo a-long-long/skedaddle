@@ -45,7 +45,7 @@ static QString repoRoot()
 WorkbenchWindow::WorkbenchWindow(QWidget *parent)
     : QMainWindow(parent)
 {
-    setWindowTitle(tr("Skedaddle 地图生产工作台"));
+    setWindowTitle(tr("地图加工"));
     resize(1024, 720);
 
     m_repo      = repoRoot();
