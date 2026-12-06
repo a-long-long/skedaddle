@@ -322,7 +322,8 @@ int main(int argc, char **argv)
         uint32_t total_written = 0;
         uint32_t total_raw = 0;
         uint32_t idx = 0;
-        int compress = (strcmp(want, "disp") == 0);
+        /* v3：routing 段也 zstd 压缩（实测 202MB→51MB，解压 530MB/s，一次性加载可忽略） */
+        int compress = 1;   /* 所有段都压缩 */
         for (size_t i = 0; i < fl.n; i++) {
             if (strcmp(section_of(fl.paths[i]), want) != 0) continue;
             char full[4096];
