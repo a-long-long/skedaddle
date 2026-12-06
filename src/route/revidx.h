@@ -34,6 +34,7 @@ typedef struct {
     uint32_t *list;       /* list_count 个 from 节点 */
     uint64_t  list_count; /* = start[n]，可能 < edge_count（脏边被跳过） */
     int       mapped;     /* 1 = start/list 指向 mmap 区，释放用 munmap 不是 free */
+    int       nm_owned;   /* 2e：1 = start/list 指向 .nm 解压 buffer（malloc），释放用 free */
     uint8_t  *map_base;
     size_t    map_len;
 } RevIdx;
@@ -45,6 +46,12 @@ int  rev_build_mem(const NMBinFile *nodes, const NMBinFile *edges,
 /* 从 <dir>/rev.bin 映射。结构或规模不匹配返回非 0（调用方回退到构建）。 */
 int  rev_load(const char *dir, const NMBinFile *nodes, const NMBinFile *edges,
               RevIdx *rv);
+
+/* 2e：从内存 buffer 解析 rev.bin（.nm 模式用）。buf 由调用方 malloc，
+ * 成功后所有权转移给 rv（rev_free 用 free 释放）。 */
+int  rev_load_mem(uint8_t *buf, size_t buf_len,
+                  const NMBinFile *nodes, const NMBinFile *edges,
+                  RevIdx *rv);
 
 /* 构建并写 <dir>/rev.bin（先写 .tmp 再 rename，写失败不影响调用方）。0 = 成功 */
 int  rev_write(const char *dir, const NMBinFile *nodes, const NMBinFile *edges);

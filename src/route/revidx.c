@@ -279,10 +279,63 @@ int rev_load(const char *dir, const NMBinFile *nodes, const NMBinFile *edges,
     return 0;
 }
 
+/* 2e：从内存 buffer 解析 rev.bin（.nm 模式用）。
+ * buf 是完整 rev.bin 文件（64B 头 + start[n+1] + list[list_count]）。
+ * 跟 rev_load 的区别：buffer 是 malloc 的，rev_free 时用 free 而不是 munmap。 */
+int rev_load_mem(uint8_t *buf, size_t buf_len,
+                 const NMBinFile *nodes, const NMBinFile *edges,
+                 RevIdx *rv)
+{
+    memset(rv, 0, sizeof(*rv));
+    if (!buf || !nodes || !edges) return -1;
+
+    uint64_t n  = nodes->hdr.rec_count;
+    uint64_t ne = edges->hdr.rec_count;
+    if (n > (uint64_t)(SIZE_MAX / 4u) - 1u) return -1;
+    size_t start_bytes = ((size_t)n + 1) * 4u;
+    if (start_bytes > SIZE_MAX - REV_HDR) return -1;
+    size_t need_min = REV_HDR + start_bytes;
+    if (buf_len < need_min) return -1;
+
+    RevHdr h;
+    memcpy(&h, buf, sizeof(h));
+    if (memcmp(h.magic, REV_MAGIC, 8) != 0 ||
+        h.version != REV_VERSION ||
+        h.hdr_bytes != REV_HDR ||
+        h.node_count != n || h.edge_count != ne ||
+        h.file_size != (uint64_t)buf_len) return -1;
+
+    if (h.list_count > (uint64_t)((SIZE_MAX - REV_HDR - start_bytes) / 4u)) return -1;
+    size_t body = start_bytes + (size_t)h.list_count * 4u;
+    if (REV_HDR + body != buf_len) return -1;
+
+    uint32_t *start = (uint32_t *)(void *)(buf + REV_HDR);
+    if ((uint64_t)start[n] != h.list_count) return -1;
+    uint64_t prev = 0;
+    for (uint64_t i = 0; i <= n; i++) {
+        uint64_t cur = start[i];
+        if (cur < prev || cur > h.list_count) return -1;
+        prev = cur;
+    }
+
+    rv->built = 1;
+    rv->mapped = 0;
+    rv->nm_owned = 1;     /* 释放时用 free 而不是 munmap */
+    rv->start = start;
+    rv->list_count = h.list_count;
+    rv->list = start + (n + 1);
+    rv->map_base = buf;
+    rv->map_len  = buf_len;
+    return 0;
+}
+
 void rev_free(RevIdx *rv)
 {
     if (!rv) return;
-    if (rv->mapped) {
+    if (rv->nm_owned) {
+        /* 2e：start/list 都指向同一个 malloc buffer（map_base） */
+        free(rv->map_base);
+    } else if (rv->mapped) {
         if (rv->map_base) sk_munmap(rv->map_base, rv->map_len);
     } else {
         free(rv->start);

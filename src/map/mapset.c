@@ -75,6 +75,8 @@ static void src_close(MapSrc *s)
     /* 2a-2：.nm 模式——routing/contour 内存块所有权已转移给 NMBinFile，
      * nmbin_close 会 free。这里只需 nm_close 释放 mmap 句柄 + disp_toc 数组。 */
     if (s->nm) { nm_close(s->nm); free(s->nm); s->nm = NULL; }
+    /* 2e：rev.bin buffer 若没被路由消费（没建 Router），这里 free */
+    if (s->nm_rev_buf) { free(s->nm_rev_buf); s->nm_rev_buf = NULL; s->nm_rev_buf_len = 0; }
     memset(s, 0, sizeof(*s));
 }
 
@@ -557,11 +559,79 @@ static int src_open_from_nm(MapSrc *s, const char *nm_path)
         }
     }
 
+    /* 2e：edge tiles（tiles.bin + edgelist.bin）—— 路由吸附依赖
+     * tile_prov_count / mapset_query_tile 用 s->tiles 找 Z14 瓦片内节点。
+     * 注意：nm_pack 把 tiles/edgelist 归 disp 段（不是 routing），按需解压。 */
+    s->has_tiles = 0;
+    {
+        uint8_t *tbuf = NULL; uint32_t tlen = 0;
+        uint8_t *ebuf = NULL; uint32_t elen = 0;
+        if (nm_disp_decompress(nm, "tiles.bin", &tbuf, &tlen) == 0
+            && nm_disp_decompress(nm, "edgelist.bin", &ebuf, &elen) == 0) {
+            /* buffer 含 NAVMBIN 头（512B 元数据区）。复制 payload 到独立 malloc buffer，
+             * 让 nmbin_close 正常 free（不能直接拿 buffer+512 当 data，否则头 512B 泄漏）。 */
+            static const char MAGIC[8] = "NAVMBIN\x01";
+            size_t min_meta = 128 + 16 * 24;
+            int t_ok = 0, e_ok = 0;
+            if (tlen >= min_meta + 8 && memcmp(tbuf, MAGIC, 8) == 0) {
+                uint32_t rec_count = *(uint32_t *)(tbuf + 20);
+                size_t payload = tlen - min_meta;
+                uint8_t *pc = malloc(payload);
+                if (pc) {
+                    memcpy(pc, tbuf + min_meta, payload);
+                    memset(&s->tiles, 0, sizeof(s->tiles));
+                    s->tiles.data = pc;
+                    s->tiles.data_len = payload;
+                    s->tiles.hdr.rec_count = rec_count;
+                    s->tiles.hdr.rec_size = SK_TILE_REC_BYTES;
+                    s->tiles.mapped = 0;
+                    t_ok = 1;
+                }
+            }
+            if (elen >= min_meta + 8 && memcmp(ebuf, MAGIC, 8) == 0) {
+                uint32_t rec_count = *(uint32_t *)(ebuf + 20);
+                size_t payload = elen - min_meta;
+                uint8_t *pc = malloc(payload);
+                if (pc) {
+                    memcpy(pc, ebuf + min_meta, payload);
+                    memset(&s->edgelist, 0, sizeof(s->edgelist));
+                    s->edgelist.data = pc;
+                    s->edgelist.data_len = payload;
+                    s->edgelist.hdr.rec_count = rec_count;
+                    s->edgelist.hdr.rec_size = SK_XL2_BYTES;
+                    s->edgelist.mapped = 0;
+                    e_ok = 1;
+                }
+            }
+            if (t_ok && e_ok && tiles_index_ok(&s->tiles)) {
+                s->has_tiles = 1;
+            } else {
+                if (t_ok) nmbin_close(&s->tiles);
+                if (e_ok) nmbin_close(&s->edgelist);
+            }
+        }
+        free(tbuf); free(ebuf);   /* 无论成功失败都 free 原始 buffer（payload 已复制） */
+    }
+
+    /* 2e：rev.bin 预解压（路由反向索引用，跳过 rev_build_mem 的 300ms 构建） */
+    s->nm_rev_buf = NULL;
+    s->nm_rev_buf_len = 0;
+    {
+        const NmFile *rev = nm_routing_find(nm, "rev.bin");
+        if (rev && rev->data) {
+            s->nm_rev_buf = rev->data;
+            s->nm_rev_buf_len = rev->size;
+            /* 所有权已转移，避免 nm_close 重复 free */
+            ((NmFile *)rev)->data = NULL;
+            ((NmFile *)rev)->size = 0;
+        }
+    }
+
     /* 2b：disp 段——先置 s->nm，再调 disp_open() 从 disp.idx 解压网格参数 */
     s->nm = nm;
     s->has_disp_tiles = 0;
     s->has_features = 0;
-    s->has_tiles = 0;
+    /* has_tiles 已由上面 edge tiles 逻辑设置，不在这里重置 */
     if (disp_open(s) != 0) {
         /* disp.idx 解析失败：无 tile 模式（后续回退整省） */
         s->has_disp_tiles = 0;

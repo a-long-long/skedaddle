@@ -92,6 +92,10 @@ typedef struct {
      * 给下面的 NMBinFile，disp tile 通过 nm_disp_decompress() 按需解压）。
      * s->dir 仍然是 .nm 文件所在的目录（disp.idx / t_X_Y.* 等查找路径）。 */
     NmMap    *nm;             /* nm_open() 句柄；NULL = 目录模式 */
+    /* 2e：.nm 模式下预解压的 rev.bin buffer（路由反向索引用）。
+     * NULL = 未解压（目录模式或 .nm 里没 rev.bin）。所有权：malloc，路由层 rev_load_mem 接管。 */
+    uint8_t  *nm_rev_buf;
+    uint32_t  nm_rev_buf_len;
 } MapSrc;
 
 typedef struct {

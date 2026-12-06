@@ -694,9 +694,19 @@ static void expand_dir(Router *r, int dir, uint64_t ck, StEnt *e0,
         } else {
             RevIdx *rv = &r->rv[p];
             if (!rv->built) {
+                /* 2e：.nm 模式优先用预解压的 rev.bin buffer */
+                MapSrc *s_mut = (MapSrc *)s;      /* 转移 nm_rev_buf 所有权需要写 */
+                if (s_mut->nm_rev_buf) {
+                    uint8_t *buf = s_mut->nm_rev_buf;
+                    size_t buf_len = s_mut->nm_rev_buf_len;
+                    s_mut->nm_rev_buf = NULL;
+                    s_mut->nm_rev_buf_len = 0;
+                    if (rev_load_mem(buf, buf_len, &s->nodes, &s->edges, rv) != 0)
+                        free(buf);   /* 失败要 free，否则泄漏 */
+                }
                 /* 优先用构建期落盘的 rev.bin；没有或规模对不上就现场建。
                    两条路共用 rev_build_mem()，见 revidx.h 顶部的说明。 */
-                if (rev_load(s->dir, &s->nodes, &s->edges, rv) != 0)
+                if (!rv->built && rev_load(s->dir, &s->nodes, &s->edges, rv) != 0)
                     rev_build_mem(&s->nodes, &s->edges, s->name, rv);
             }
             if (!rv->start || !rv->list) continue;
