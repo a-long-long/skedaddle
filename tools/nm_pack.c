@@ -115,12 +115,31 @@ static int walk_dir(const char *root, const char *sub, FileList *fl)
     return rc;
 }
 
-/* 按前缀分 section（v1：3 个 section） */
+/* 按前缀分 section
+ *   routing（热，不压缩）：nodes/edges/edgelist/rev/lanes/restrictions —— 算路随机读
+ *   disp（冷，zstd 压缩）：t_X_Y.* + areas/lines/polyrefs/names/tiles/chunks/disp.idx/manifest
+ *   contour：beijing_contour* —— 等高线
+ */
 static const char *section_of(const char *rel)
 {
-    if (strncmp(rel, "t_", 2) == 0)      return "disp";   /* 显示层 tile */
-    if (strncmp(rel, "contour", 7) == 0) return "contour";
-    return "routing";                                     /* nodes/edges/restrictions/names/manifest ... */
+    /* 等高线 */
+    if (strstr(rel, "contour") != NULL) return "contour";
+
+    /* 显示层 tile */
+    if (strncmp(rel, "t_", 2) == 0) return "disp";
+
+    /* 显示层非 tile 数据（areas/lines/polyrefs/names/tiles/chunks/disp.idx/manifest） */
+    static const char *disp_files[] = {
+        "areas.bin", "lines.bin", "polyrefs.bin", "names.bin",
+        "tiles.bin", "chunks.json", "chunks.json.gz",
+        "disp.idx", "manifest.txt",
+    };
+    for (size_t i = 0; i < sizeof(disp_files)/sizeof(disp_files[0]); i++) {
+        if (strcmp(rel, disp_files[i]) == 0) return "disp";
+    }
+
+    /* 其他全部归 routing（nodes/edges/edgelist/rev/lanes/restrictions/lane_names） */
+    return "routing";
 }
 
 /* 读整个文件到 malloc buffer（不依赖 stat，fseek+ftell 拿真实大小）。
