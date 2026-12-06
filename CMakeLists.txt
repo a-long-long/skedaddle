@@ -690,7 +690,7 @@ if(QT)
     # 故意不用 Q_OBJECT 才不需要；workbench 后续要用信号槽，直接开）。
     set_target_properties(skedaddle_workbench PROPERTIES AUTOMOC ON)
     target_link_libraries(skedaddle_workbench PRIVATE
-        ${QT}::Widgets ${QT}::Network Threads::Threads)
+        ${QT}::Widgets ${QT}::Network Threads::Threads skedaddle_i18n)
 
     # 卫星天顶图单元自检（独立可执行）：模型数据合理 + 天顶图确实渲染出内容。
     # 不依赖整 App，编译期宏 HAVE_QT_POSITIONING 同样控制卫星源分支。

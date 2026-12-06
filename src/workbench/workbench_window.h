@@ -1,16 +1,25 @@
-/* workbench_window.h — skedaddle_workbench 的主窗口。
+/* workbench_window.h — skedaddle_workbench 的主窗口（4 Tab 布局）。
  *
- * 这是一个**纯生产工具**的 GUI：把"下载 pbf → 转 nmbin → 生成等高线 →
- * 生成地形栅格"这条流水线从 skedaddle Qt 前端里独立出来。skedaddle
- * 本体只负责"加载已生产好的产物"，不再内嵌下载对话框。
+ * 4 个 Tab：
+ *   ① 下载 PBF     —— 嵌入迁移来的 DownloadDialog
+ *   ② PBF 转 NMBin —— 列 sources 目录下的 .osm.pbf，按钮调 graph_extract.exe
+ *   ③ 生成等高线   —— 列 products/graph 下的省目录，按钮调 download_srtm.py + gen_contours.exe
+ *   ④ 生成地形栅格 —— 同上，按钮调 gen_terrain.exe
  *
- * Task 1 阶段：空 QMainWindow 骨架，仅验证 Qt 程序能独立构建启动。
- * 后续 Task 3+ 会在主窗口里加 QTabWidget（4 个功能 Tab）。
+ * 所有 CLI 调用走 QProcess 异步（不阻塞 UI 线程）；按钮点击后禁用、
+ * 进程结束后恢复（状态闭环，参考 Qt 多线程经验教训）。
  */
 #ifndef SK_WORKBENCH_WINDOW_H
 #define SK_WORKBENCH_WINDOW_H
 
 #include <QMainWindow>
+
+class QTabWidget;
+class QListWidget;
+class QTextEdit;
+class QPushButton;
+class QProcess;
+class DownloadDialog;
 
 class WorkbenchWindow : public QMainWindow
 {
@@ -18,6 +27,51 @@ class WorkbenchWindow : public QMainWindow
 public:
     explicit WorkbenchWindow(QWidget *parent = nullptr);
     ~WorkbenchWindow() override;
+
+private slots:
+    /* ---- Tab ②：PBF 转 NMBin ---- */
+    void onConvertClicked();
+    /* ---- Tab ③：生成等高线 ---- */
+    void onContoursClicked();
+    /* ---- Tab ④：生成地形栅格 ---- */
+    void onTerrainClicked();
+
+private:
+    /* 统一的 CLI 异步运行器：禁用按钮、起进程、实时日志、结束恢复按钮。 */
+    void runCli(QProcess **proc, QPushButton *btn, QTextEdit *log,
+                const QString &program, const QStringList &args,
+                const QString &workdir);
+
+    /* 扫描 sources 目录下的 .osm.pbf 文件，填到 listWidget。 */
+    void refreshPbfList();
+    /* 扫描 products/graph 下的省目录，填到 listWidget。 */
+    void refreshGraphList();
+
+    /* ---- UI 组件 ---- */
+    QTabWidget   *m_tabs      = nullptr;
+    DownloadDialog *m_dlDlg   = nullptr;   /* Tab ①：下载对话框（懒创建） */
+
+    /* Tab ② */
+    QListWidget  *m_pbfList  = nullptr;
+    QPushButton   *m_convertBtn = nullptr;
+    QTextEdit     *m_convertLog = nullptr;
+    QProcess      *m_convertProc = nullptr;
+
+    /* Tab ③ */
+    QListWidget   *m_graphList  = nullptr;
+    QPushButton   *m_contoursBtn = nullptr;
+    QTextEdit     *m_contoursLog = nullptr;
+    QProcess      *m_contoursProc = nullptr;
+
+    /* Tab ④ */
+    QPushButton   *m_terrainBtn  = nullptr;
+    QTextEdit     *m_terrainLog  = nullptr;
+    QProcess      *m_terrainProc = nullptr;
+
+    /* ---- 路径约定 ---- */
+    QString m_repo;      /* 项目根（含 sources/ products/ tools/ scripts/） */
+    QString m_sources;   /* repo/sources */
+    QString m_graphRoot; /* repo/products/graph */
 };
 
 #endif
