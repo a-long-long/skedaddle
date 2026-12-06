@@ -86,11 +86,14 @@ bool SkNmeaSource::connectTo(Proto p, const QString &host, int port,
             return false;
         }
         m_active = true;      /* UDP 监听立即就绪 */
-    } else {  /* SERIAL */
+    } else {  /* SERIAL / BT_SPP：都走 QSerialPort；BT_SPP 仅默认波特率不同 */
 #ifdef HAVE_QT_SERIALPORT
         m_serial = new QSerialPort(this);
         m_serial->setPortName(device);
-        m_serial->setBaudRate((qint32)baud);
+        /* 蓝牙 GPS 默认 9600（多数模块出厂就是这个值）；普通串口 4800。
+         * 用户在配置框里可覆盖。 */
+        m_serial->setBaudRate((qint32)(baud > 0 ? baud :
+                                        (p == PROTO_BT_SPP ? 9600 : 4800)));
         if (!m_serial->open(QIODevice::ReadOnly)) {
             m_err = m_serial->errorString();
             m_active = false;
@@ -101,7 +104,7 @@ bool SkNmeaSource::connectTo(Proto p, const QString &host, int port,
         });
         m_active = true;
 #else
-        m_err = QStringLiteral("本构建未启用 Qt SerialPort，不支持串口");
+        m_err = QStringLiteral("本构建未启用 Qt SerialPort，不支持串口/蓝牙 SPP");
         m_active = false;
         return false;
 #endif

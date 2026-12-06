@@ -24,7 +24,14 @@
  * 与 SkSatelliteModel；stale() 判定信号丢失→回退模拟。 */
 class SkNmeaSource : public QObject {
 public:
-    enum Proto { PROTO_TCP, PROTO_UDP, PROTO_SERIAL };
+    /* 传输协议：
+     *   TCP / UDP  — 网络流（OsmAnd NMEA 输出、gpsd 转发等）
+     *   SERIAL     — 本机直连串口（USB GPS、TTL 串口模块）
+     *   BT_SPP    — 蓝牙 GPS（Windows 上 SPP 已配对后自动建虚拟 COM 口，
+     *                内部走 SERIAL 路径，仅默认波特率改 9600、设备由对话框枚举）。
+     * ★ 不引入 QtBluetooth 直连：Windows 上 QtBluetooth SPP/SDP 不稳，
+     *   走"配对后虚拟 COM 口"路径最稳（见 main_window_ext_signal.cpp 注释）。 */
+    enum Proto { PROTO_TCP, PROTO_UDP, PROTO_SERIAL, PROTO_BT_SPP };
 
     explicit SkNmeaSource(QObject *parent = nullptr);
     ~SkNmeaSource();

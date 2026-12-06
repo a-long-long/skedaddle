@@ -23,6 +23,9 @@
 #include <QLineEdit>
 #include <QLabel>
 #include <QDialogButtonBox>
+#ifdef HAVE_QT_SERIALPORT
+#include <QSerialPortInfo>
+#endif
 
 /* ---------------- 外部信号（NMEA）接入 ---------------- */
 
@@ -34,11 +37,13 @@ void MainWindow::toggleExtSignal()
     app_persist_settings(m_a);          /* 落盘 */
 
     if (on) {
-        int proto = settings_get_int(m_a->cfg, "extsig_proto", 0);  /* 0 TCP 1 UDP 2 串口 */
+        int proto = settings_get_int(m_a->cfg, "extsig_proto", 0);  /* 0 TCP 1 UDP 2 串口 3 蓝牙SPP */
         QString host = QString::fromUtf8(settings_get_str(m_a->cfg, "extsig_host", ""));
         int     port = settings_get_int(m_a->cfg, "extsig_port", 0);
         QString dev  = QString::fromUtf8(settings_get_str(m_a->cfg, "extsig_dev", ""));
-        bool haveCfg = (proto == 2) ? !dev.isEmpty() : (!host.isEmpty() && port > 0);
+        /* 串口/蓝牙 SPP 都需要 device；TCP/UDP 需要 host+port */
+        bool needDev = (proto == 2 || proto == 3);
+        bool haveCfg = needDev ? !dev.isEmpty() : (!host.isEmpty() && port > 0);
         if (haveCfg) connectExt();
         else         showExtSignalDialog();   /* 没配过 → 弹框引导 */
     } else {
@@ -57,7 +62,8 @@ void MainWindow::toggleExtSignal()
 }
 
 /* 按设置里保存的协议/地址/端口/串口建立外部信号连接。
- * 真实数据由 tick() 里的 applyExtSignal() 每帧灌进 App 与天顶图模型。 */
+ * 真实数据由 tick() 里的 applyExtSignal() 每帧灌进 App 与天顶图模型。
+ * ★ proto==3（蓝牙 SPP）映射到 PROTO_BT_SPP：内部走 SERIAL，但默认波特率 9600。 */
 void MainWindow::connectExt()
 {
     if (!m_nmea) m_nmea = new SkNmeaSource(this);
@@ -70,6 +76,7 @@ void MainWindow::connectExt()
 
     SkNmeaSource::Proto p = (proto == 1) ? SkNmeaSource::PROTO_UDP
                        : (proto == 2) ? SkNmeaSource::PROTO_SERIAL
+                       : (proto == 3) ? SkNmeaSource::PROTO_BT_SPP
                                       : SkNmeaSource::PROTO_TCP;
     m_nmea->connectTo(p, host, port, dev, baud);
     if (!m_nmea->active() && !m_nmea->errorString().isEmpty())
@@ -128,16 +135,21 @@ void MainWindow::applyExtSignal()
     }
 }
 
-/* 外部信号连接配置对话框：协议（TCP/UDP/串口）+ 地址/端口/设备/波特。
- * 确认后持久化到 extsig_* 设置并立即连接；取消则不动。 */
+/* 外部信号连接配置对话框：协议（TCP/UDP/串口/蓝牙SPP）+ 地址/端口/设备/波特。
+ * 确认后持久化到 extsig_* 设置并立即连接；取消则不动。
+ *
+ * ★ 蓝牙 SPP 不走 QtBluetooth 直连（Windows 上 SDP/RFCOMM 不稳）：
+ *   用户先在 Windows「蓝牙设置」里配对 GPS 模块 → 系统自动建一个虚拟 COM 口
+ *   （设备管理器里能看到）→ 这里枚举所有带"蓝牙/Bluetooth"标识的 COM 口供选择。
+ *   选中后内部走 SERIAL 路径（SkNmeaSource::PROTO_BT_SPP = SERIAL + 默认 9600）。 */
 void MainWindow::showExtSignalDialog()
 {
     QDialog dlg(this);
     dlg.setWindowTitle(trc("外部信号接入设置"));
-    dlg.setMinimumWidth(380);
+    dlg.setMinimumWidth(420);
     auto *vl = new QVBoxLayout(&dlg);
 
-    int proto = settings_get_int(m_a->cfg, "extsig_proto", 0);
+    int proto = settings_get_int(m_a->cfg, "extsig_proto", 0);  /* 0 TCP 1 UDP 2 串口 3 蓝牙SPP */
     QString host = QString::fromUtf8(settings_get_str(m_a->cfg, "extsig_host", ""));
     int     port = settings_get_int(m_a->cfg, "extsig_port", 0);
     QString dev  = QString::fromUtf8(settings_get_str(m_a->cfg, "extsig_dev", ""));
@@ -145,24 +157,80 @@ void MainWindow::showExtSignalDialog()
 
     auto *form = new QFormLayout();
     auto *protoCb = new QComboBox();
-    protoCb->addItems(QStringList() << trc("TCP") << trc("UDP") << trc("串口"));
+    protoCb->addItems(QStringList() << trc("TCP") << trc("UDP") << trc("串口")
+                                     << trc("蓝牙 SPP"));
     protoCb->setCurrentIndex(proto);
     auto *hostLe = new QLineEdit(host);     hostLe->setPlaceholderText(trc("主机地址（TCP/UDP）"));
     auto *portLe = new QLineEdit(port ? QString::number(port) : QString());
     portLe->setPlaceholderText(trc("端口（TCP/UDP）"));
-    auto *devLe  = new QLineEdit(dev);      devLe->setPlaceholderText(trc("串口设备（如 COM3 / /dev/ttyUSB0）"));
+    /* 串口/蓝牙 SPP：用下拉枚举（比手填 COM 号友好）。
+     * ★ 枚举 QSerialPortInfo::availablePorts()，按硬件标识过滤：
+     *   - 蓝牙 SPP：含 "Bluetooth" / "蓝牙" 的（系统给配对设备建的虚拟 COM 口）
+     *   - 普通串口：其余（USB/TTL/主板串口）
+     * 下拉项格式："COM3 — 蓝牙 GPS-BT-01"，存的值是设备名 "COM3"。 */
+    auto *devCb = new QComboBox();
+    devCb->setEditable(true);   /* 允许手填（设备名不在枚举里时兜底） */
     auto *baudLe = new QLineEdit(QString::number(baud));
-    baudLe->setPlaceholderText(trc("波特率（串口）"));
+    baudLe->setPlaceholderText(trc("波特率（串口默认 4800，蓝牙 SPP 默认 9600）"));
     form->addRow(trc("协议"), protoCb);
     form->addRow(trc("主机"), hostLe);
     form->addRow(trc("端口"), portLe);
-    form->addRow(trc("串口设备"), devLe);
+    form->addRow(trc("设备"), devCb);
     form->addRow(trc("波特率"), baudLe);
     vl->addLayout(form);
 
+    /* 协议切换时刷新设备下拉：
+     * - TCP/UDP：禁用设备/波特率行
+     * - 串口：列出所有 COM 口
+     * - 蓝牙 SPP：只列带蓝牙标识的 COM 口（没匹配项时提示去系统配对） */
+    auto refreshDevList = [&](int p) {
+        devCb->clear();
+        bool isBt = (p == 3);
+        bool isSerial = (p == 2 || p == 3);
+#ifdef HAVE_QT_SERIALPORT
+        const auto infos = QSerialPortInfo::availablePorts();
+        for (const QSerialPortInfo &inf : infos) {
+            const QString desc = inf.description();
+            const QString manu = inf.manufacturer();
+            const QString hwid = inf.systemLocation();
+            const bool bt = desc.contains(QStringLiteral("Bluetooth"), Qt::CaseInsensitive)
+                         || desc.contains(QStringLiteral("蓝牙"))
+                         || manu.contains(QStringLiteral("Bluetooth"), Qt::CaseInsensitive);
+            if (isBt && !bt) continue;       /* 蓝牙模式：只留蓝牙设备 */
+            if (!isBt && bt) continue;       /* 普通串口：排除蓝牙虚拟口（避免混淆） */
+            QString label = inf.portName();
+            if (!desc.isEmpty()) label += QStringLiteral(" — ") + desc;
+            devCb->addItem(label, inf.portName());
+        }
+        if (isBt && devCb->count() == 0) {
+            devCb->addItem(trc("（未发现已配对的蓝牙 GPS，请先在系统蓝牙设置里配对）"));
+            devCb->setEnabled(false);
+        } else {
+            devCb->setEnabled(true);
+        }
+#else
+        if (isBt) devCb->addItem(trc("（本构建未启用 Qt SerialPort，不支持串口/蓝牙）"));
+        else      devCb->addItem(dev);
+        devCb->setEnabled(isSerial && devCb->count() > 0);
+#endif
+        /* 选中之前保存的设备（按 portName 匹配） */
+        if (!dev.isEmpty()) {
+            int idx = devCb->findData(dev);
+            if (idx >= 0) devCb->setCurrentIndex(idx);
+            else          devCb->setEditText(dev);
+        }
+        hostLe->setEnabled(!isSerial);
+        portLe->setEnabled(!isSerial);
+        baudLe->setEnabled(isSerial);
+    };
+    refreshDevList(proto);
+    connect(protoCb, QOverload<int>::of(&QComboBox::currentIndexChanged),
+            &dlg, refreshDevList);
+
     auto *hint = new QLabel(trc("从外部 GNSS / 蓝牙 GPS 接收机接 NMEA-0183 流：\n"
-                               "TCP/UDP 填接收机或转发软件（如 gpsd、OsmAnd 的 NMEA 输出）监听的地址与端口；\n"
-                               "串口填本机连接的 GPS 模块设备。"));
+                               "· TCP/UDP：填接收机或转发软件（如 gpsd、OsmAnd 的 NMEA 输出）监听的地址与端口；\n"
+                               "· 串口：填本机直连的 USB/TTL GPS 模块；\n"
+                               "· 蓝牙 SPP：先在系统蓝牙设置里配对 GPS 模块，再从下拉选对应的虚拟 COM 口。"));
     hint->setWordWrap(true);
     vl->addWidget(hint);
 
@@ -176,7 +244,9 @@ void MainWindow::showExtSignalDialog()
     proto = protoCb->currentIndex();
     host  = hostLe->text().trimmed();
     port  = portLe->text().toInt();
-    dev   = devLe->text().trimmed();
+    /* 设备：优先取下拉的 data（portName），没有则取用户手填的文本 */
+    dev   = devCb->currentData().toString();
+    if (dev.isEmpty()) dev = devCb->currentText().trimmed();
     baud  = baudLe->text().toInt();
     settings_set_int(m_a->cfg, "extsig_proto", proto);
     settings_set_str(m_a->cfg, "extsig_host", host.toUtf8().constData());
