@@ -674,6 +674,23 @@ if(QT)
 
     message(STATUS "Qt 前端: 启用 (${QT} ${${QT}Widgets_VERSION})")
 
+    # ---- skedaddle_workbench（地图生产工作台）----
+    # 独立 Qt 程序：把"下载 pbf → 转 nmbin → 生成等高线/地形栅格"的生产流水线
+    # 从 skedaddle 本体迁出。skedaddle.exe 只负责加载已生产好的产物，不再内嵌
+    # 下载对话框。详见 .trae/specs/workbench/spec.md。
+    #
+    # Task 1 阶段：只链接 Qt::Widgets（最小骨架）；后续 Task 加 download_dialog.cpp
+    # 时再按需追加 Network 等模块。
+    add_executable(skedaddle_workbench
+        src/workbench/workbench_main.cpp
+        src/workbench/workbench_window.cpp)
+    target_include_directories(skedaddle_workbench PRIVATE ${CMAKE_SOURCE_DIR}/src)
+    # WorkbenchWindow 用了 Q_OBJECT ⇒ 必须开 AUTOMOC 跑 MOC（skedaddle 本体
+    # 故意不用 Q_OBJECT 才不需要；workbench 后续要用信号槽，直接开）。
+    set_target_properties(skedaddle_workbench PROPERTIES AUTOMOC ON)
+    target_link_libraries(skedaddle_workbench PRIVATE
+        ${QT}::Widgets Threads::Threads)
+
     # 卫星天顶图单元自检（独立可执行）：模型数据合理 + 天顶图确实渲染出内容。
     # 不依赖整 App，编译期宏 HAVE_QT_POSITIONING 同样控制卫星源分支。
     add_executable(skedaddle_satellite_selftest
