@@ -46,6 +46,32 @@ int main(int argc, char **argv)
                lat / 1e7, lon / 1e7, lat, lon);
     }
 
+    /* 2d：验证路名池 / 车道名池解析 */
+    for (int i = 0; i < ms.n; i++) {
+        const MapSrc *s = &ms.srcs[i];
+        printf("路名池 np: ready=%d n=%u", s->np.ready, s->np.n);
+        if (s->np.ready) {
+            /* 找第一个非空名 */
+            for (uint32_t k = 0; k < s->np.n; k++) {
+                if (s->np.blob[s->np.off[k]] != '\0') {
+                    printf(" 首名(k=%u): '%s'", k, s->np.blob + s->np.off[k]);
+                    break;
+                }
+            }
+        }
+        printf("\n");
+        printf("车道名池 lnp: ready=%d n=%u", s->lnp.ready, s->lnp.n);
+        if (s->lnp.ready) {
+            for (uint32_t k = 0; k < s->lnp.n; k++) {
+                if (s->lnp.blob[s->lnp.off[k]] != '\0') {
+                    printf(" 首名(k=%u): '%s'", k, s->lnp.blob + s->lnp.off[k]);
+                    break;
+                }
+            }
+        }
+        printf("\n");
+    }
+
     /* 2b：调 mapset_set_view 触发 disp tile 按需解压 */
     printf("--- 调 mapset_set_view（北京视口） ---\n");
     int32_t vb[4] = { 395000000, 1160000000, 405000000, 1170000000 };  /* s w n e */

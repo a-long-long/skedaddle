@@ -27,28 +27,54 @@ int name_pool_open(NamePool *np, const char *names_path)
 
     NMBinFile nf;
     if (nmbin_open(names_path, &nf) != 0) return -1;
+    /* nf.data 已跳过 NAVMBIN 元数据区（nmbin_open 内部处理），直接是 payload */
+    int rc = name_pool_open_mem(np, nf.data, nf.data_len);
+    nmbin_close(&nf);
+    return rc;
+}
+
+/* 2d：从内存 buffer 直接解析 NamePool。
+ * buf 有两种格式：
+ *   (a) 纯 payload（u32 count + off[count+1] + blob）——如 nmbin_open 后的 data；
+ *   (b) 完整 NAVMBIN 文件 buffer（128B 头 + 16 字段表 + payload）——如 .nm 解压出来的。
+ * 内部自动识别：buf 前 8 字节是 "NAVMBIN\x01" 就跳过 512B 元数据区。 */
+int name_pool_open_mem(NamePool *np, const void *buf, size_t buf_len)
+{
+    memset(np, 0, sizeof(*np));
+    if (!buf || buf_len < 9) return -1;
+
+    const uint8_t *d = (const uint8_t *)buf;
+    size_t d_len = buf_len;
+
+    /* NAVMBIN magic：前 8 字节 "NAVMBIN\x01" */
+    static const char MAGIC[8] = "NAVMBIN\x01";
+    if (d_len >= 8 && memcmp(d, MAGIC, 8) == 0) {
+        /* 跳过 128B 头 + 16 字段表 = 512B 元数据区（跟 nmbin_open 一致） */
+        size_t min_meta = 128 + 16 * 24;
+        if (d_len < min_meta + 9) return -1;
+        d += min_meta;
+        d_len -= min_meta;
+    }
 
     /* names.bin 的 payload 是：u32 count + u32 off[count+1] + NUL 分隔 blob。
      * 这里必须把 count/offset 当成**不可信输入**校验：nmbin_check 只验记录区长度，
      * 不验 count 与 offset 的语义。旧实现遇到 cnt=UINT32_MAX 会因 cnt+1 回绕
      * 跳过长度检查，随后 i<=cnt 的循环越界；偏移越界也会让 paint 直接读坏内存。 */
-    if (nf.data_len < 9) { nmbin_close(&nf); return -1; }
-    const uint8_t *d = nf.data;
+    if (d_len < 9) return -1;
     uint32_t cnt = sk_get_u32(d);
-    if (cnt == 0) { nmbin_close(&nf); return -1; }
-    uint64_t max_cnt = (uint64_t)((nf.data_len - 4) / 4) - 1;
-    if ((uint64_t)cnt > max_cnt) { nmbin_close(&nf); return -1; }
+    if (cnt == 0) return -1;
+    uint64_t max_cnt = (uint64_t)((d_len - 4) / 4) - 1;
+    if ((uint64_t)cnt > max_cnt) return -1;
 
     size_t offs_bytes = ((size_t)cnt + 1) * 4;
-    size_t blob_len = nf.data_len - 4 - offs_bytes;
-    if (blob_len == 0 || blob_len == SIZE_MAX) { nmbin_close(&nf); return -1; }
+    size_t blob_len = d_len - 4 - offs_bytes;
+    if (blob_len == 0 || blob_len == SIZE_MAX) return -1;
 
     np->n = cnt;
     np->off = calloc((size_t)cnt + 1, sizeof(uint32_t));
     np->blob = malloc(blob_len + 1);
     if (!np->off || !np->blob) {
         name_pool_close(np);
-        nmbin_close(&nf);
         return -1;
     }
     for (uint32_t i = 0; i <= cnt; i++)
@@ -66,13 +92,11 @@ int name_pool_open(NamePool *np, const char *names_path)
             goto bad;
     }
 
-    nmbin_close(&nf);
     np->ready = 1;
     return 0;
 
 bad:
     name_pool_close(np);
-    nmbin_close(&nf);
     return -1;
 }
 

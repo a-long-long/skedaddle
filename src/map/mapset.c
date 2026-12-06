@@ -527,13 +527,33 @@ static int src_open_from_nm(MapSrc *s, const char *nm_path)
         }
     }
 
-    /* lanes / lane_names（.nm 里 lanes.bin 是 u32 转向串 id 数组） */
+    /* 2d：lanes / lane_names（.nm 里 lanes.bin 是 u32 转向串 id 数组）
+     * lane_names.bin 是 NamePool 格式——用 name_pool_open_mem 从内存 buffer 解析 */
     s->has_lanes = 0;
     if (lanes && lanes->data && lane_names && lane_names->data) {
         if (nm_wrap_to_nmbin((NmFile *)lanes, NMBIN_KIND_LANES, 4, &s->lanes) == 0) {
-            /* lane_names.bin 是 NamePool 格式，不是 NMBinFile——.nm 里暂时直接按文件处理
-             * 但 NamePool 没有 nm 模式入口，先跳过（2b 再补） */
-            s->has_lanes = 1;
+            /* lane_names：NamePool 从解压 buffer 解析（内部 memcpy 走 off/blob），
+             * 之后 NmFile.data 已置 NULL（nm_wrap 接管模式）——但 lane_names 没 wrap，
+             * 所以这里手动 free 它的解压 buffer。 */
+            if (name_pool_open_mem(&s->lnp, lane_names->data, lane_names->size) == 0) {
+                s->has_lanes = 1;
+            }
+            free(lane_names->data);
+            ((NmFile *)lane_names)->data = NULL;
+            ((NmFile *)lane_names)->size = 0;
+        }
+    }
+
+    /* 2d：路名池 names.bin（在 disp 段，按需解压一次） */
+    {
+        uint8_t *names_buf = NULL; uint32_t names_sz = 0;
+        if (nm_disp_decompress(nm, "names.bin", &names_buf, &names_sz) == 0) {
+            if (name_pool_open_mem(&s->np, names_buf, names_sz) != 0) {
+                fprintf(stderr, "图集: %s 无路名池（不画路名标注）\n", s->name);
+            }
+            free(names_buf);
+        } else {
+            fprintf(stderr, "图集: %s disp 段无 names.bin（不画路名标注）\n", s->name);
         }
     }
 

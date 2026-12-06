@@ -26,6 +26,11 @@ typedef struct {
 /* 打开/关闭路名池。names_path 指向该省的 names.bin。
  * 失败返回 -1，且 np 已被清成安全空态（可重复调用 name_pool_close）。 */
 int  name_pool_open(NamePool *np, const char *names_path);
+
+/* 2d：从内存 buffer 直接解析（.nm 模式用）。
+ * buf 可以是纯 payload，也可以是完整 NAVMBIN 文件 buffer（自动跳过 512B 元数据区）。 */
+int  name_pool_open_mem(NamePool *np, const void *buf, size_t buf_len);
+
 void name_pool_close(NamePool *np);
 
 #endif
