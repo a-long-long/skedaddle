@@ -267,6 +267,7 @@ private:
     QToolButton  *m_extBtn = nullptr;   /* 右栏「外部信号」按钮（可勾选，亮起=信号接入开） */
     SkNmeaSource *m_nmea = nullptr;     /* 外部定位信号源（NMEA；无连接时为 nullptr） */
     bool          m_extReal = false;    /* 当前外部信号是否处于"真实数据接管"状态（用于回退去抖） */
+    int           m_gpsDetectRetries = 0;  /* 自动探测重探已轮数（探不到时每 60s 重试，达上限停） */
     int           m_lang = 0;            /* 当前语言（I18nLang 枚举值；持久化到 settings 的 lang 键） */
 };
 

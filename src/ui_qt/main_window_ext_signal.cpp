@@ -17,6 +17,7 @@
 #include <QToolButton>
 #include <QSignalBlocker>
 #include <QDateTime>
+#include <QTimer>
 #include <QDialog>
 #include <QVBoxLayout>
 #include <QFormLayout>
@@ -265,15 +266,24 @@ void MainWindow::showExtSignalDialog()
  *   1. 异步串行扫所有串口/蓝牙 SPP，每个口开 1.2s 看有没有有效 NMEA 定位；
  *   2. 探到（onFound）→ 落盘配置（proto=串口/蓝牙SPP、dev=该口）→ 置 extsig_on=1
  *      → 正式 connectExt() 接管（探测口本身已关掉，由正式连接重开）；
- *   3. 探不到（onFinished(false)）→ 静默退出，不弹窗、不报错。
+ *   3. 探不到（onFinished(false)）→ 60s 后重探，最多重试 GPS_DETECT_MAX_RETRIES 轮，
+ *      之后彻底静默退出（不弹窗、不报错）。
+ *
+ * 为什么要重探兜底：用户可能启动程序后才打开蓝牙 GPS / 插上 USB 模块。
+ * 一次性探测会错过这种"后接入"场景——所以探不到就周期性再扫，直到探到或达上限。
+ * 上限是防止无限后台探测打扰（用户若根本没有 GPS，不该每 60s 扫一辈子）。
  *
  * 探测器用 this 做 parent，结束时 deleteLater 自清理，MainWindow 不持有指针。 */
+#define GPS_DETECT_RETRY_MS       60000   /* 探不到后多久重探 */
+#define GPS_DETECT_MAX_RETRIES    3       /* 总共最多 3 轮（含首轮 = 4 次探测） */
+
 void MainWindow::startGpsAutoDetect()
 {
 #ifdef HAVE_QT_SERIALPORT
     auto *det = new GpsAutoDetector(this);
     det->onFound = [this](const QString &device, bool isBt) {
-        /* 落盘探测结果并正式接管 */
+        /* 落盘探测结果并正式接管；探到即停止一切后续重探（m_gpsDetectRetries 清零） */
+        m_gpsDetectRetries = 0;
         settings_set_int(m_a->cfg, "extsig_proto", isBt ? 3 : 2);   /* 2 串口 / 3 蓝牙SPP */
         settings_set_str(m_a->cfg, "extsig_dev", device.toUtf8().constData());
         settings_set_int(m_a->cfg, "extsig_baud", isBt ? 9600 : 4800);
@@ -286,9 +296,18 @@ void MainWindow::startGpsAutoDetect()
         app_persist_settings(m_a);
         connectExt();
     };
-    det->onFinished = [det](bool ok) {
-        (void)ok;
-        det->deleteLater();          /* 无论探没探到，探测器自清理 */
+    /* 按值捕获 det 指针（C++11 兼容，避免 init-capture）；this 用于排重探定时器 */
+    det->onFinished = [this, det](bool ok) {
+        det->deleteLater();          /* 无论探没探到，本轮探测器自清理 */
+        if (ok) return;              /* 探到了（onFound 已处理接管），不用排重探 */
+        /* 探不到：未达上限则 60s 后重探一轮；达上限就彻底静默退出 */
+        if (m_gpsDetectRetries < GPS_DETECT_MAX_RETRIES) {
+            m_gpsDetectRetries++;
+            QTimer::singleShot(GPS_DETECT_RETRY_MS, this, [this]() {
+                /* 重探前若用户已手动开了外部信号（extsig_on），不再抢着自动接 */
+                if (!m_a->ext_on) startGpsAutoDetect();
+            });
+        }
     };
     det->start();
 #else
