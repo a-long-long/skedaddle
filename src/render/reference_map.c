@@ -1,6 +1,7 @@
 #include "render/reference_map.h"
 
-#include "render/paint.h"   /* paint_marker：画省会圆点 */
+#include "render/paint.h"   /* paint_marker：画省会圆点；paint_thick_line：画省界 */
+#include "render/reference_boundary_data.h"   /* RB_COORDS / RB_SEGS / RB_PROV（真实省界数据） */
 
 /* ---------------------------------------------------------------------------
  * 全国 34 省级行政区的省会/首府坐标表 —— 参照底图的唯一数据源。
@@ -60,6 +61,39 @@ void paint_reference_map(Raster *rs, const MapView *v, Font *font)
 
     MvProj pr;
     mv_proj_begin(v, &pr);
+
+    /* ---- 省界轮廓（真实数据，来自 reference_boundary_data.h）----
+     *
+     * 在省会点之前画：线垫底、点浮上。颜色用弱灰蓝（120/130/140），
+     * 与"位置示意"的定位一致——不能跟真实路网抢视觉。
+     *
+     * 画法：逐省、逐段环，把环上相邻点投影后用 paint_thick_line 连起来。
+     * 环首尾是 GeoJSON 自带闭合的，不需要我们补闭合边。
+     *
+     * 视口裁剪：整条环的所有点若都投影到画面外（粗略用 x/y 的范围判断），
+     * 整环跳过。24,950 个点 × 每视口一次投影，在 1080p 上完全吃得消。 */
+    for (int s = 0; s < RB_N_SEGS; s++) {
+        int base = RB_SEGS[s].base;
+        int n    = RB_SEGS[s].n;
+        if (n < 2) continue;
+
+        int px = 0, py = 0, has_prev = 0;
+        for (int i = 0; i < n; i++) {
+            int32_t lon_e7 = RB_COORDS[(base + i) * 2];
+            int32_t lat_e7 = RB_COORDS[(base + i) * 2 + 1];
+            int x, y;
+            mv_proj_e7(&pr, lat_e7, lon_e7, &x, &y);
+
+            /* 粗略裁剪：点离画面太远就断开线（不连到画面外的点） */
+            if (x < -20 || x > v->w + 20 || y < -20 || y > v->h + 20) {
+                has_prev = 0;
+                continue;
+            }
+            if (has_prev)
+                paint_thick_line(rs, px, py, x, y, 1, 120u | (130u << 8) | (140u << 16) | (255u << 24));
+            px = x; py = y; has_prev = 1;
+        }
+    }
 
     for (size_t i = 0; i < REF_N; i++) {
         const RefProv *p = &REF_PROVS[i];
