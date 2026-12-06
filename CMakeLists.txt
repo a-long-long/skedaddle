@@ -598,7 +598,7 @@ if(QT)
         src/ui_qt/main_window_ext_signal.cpp
         src/ui_qt/main_window_overlay.cpp
         src/ui_qt/main_window_via.cpp
-        src/ui_qt/download_dialog.cpp
+        # download_dialog.cpp 已迁到 src/workbench/（skedaddle_workbench.exe 专用）
         src/ui_qt/skyplot_draw.cpp
         src/ui_qt/satellite_model.cpp
         src/ui_qt/satellite_source.cpp
@@ -683,13 +683,14 @@ if(QT)
     # 时再按需追加 Network 等模块。
     add_executable(skedaddle_workbench
         src/workbench/workbench_main.cpp
-        src/workbench/workbench_window.cpp)
+        src/workbench/workbench_window.cpp
+        src/workbench/download_dialog.cpp)
     target_include_directories(skedaddle_workbench PRIVATE ${CMAKE_SOURCE_DIR}/src)
     # WorkbenchWindow 用了 Q_OBJECT ⇒ 必须开 AUTOMOC 跑 MOC（skedaddle 本体
     # 故意不用 Q_OBJECT 才不需要；workbench 后续要用信号槽，直接开）。
     set_target_properties(skedaddle_workbench PROPERTIES AUTOMOC ON)
     target_link_libraries(skedaddle_workbench PRIVATE
-        ${QT}::Widgets Threads::Threads)
+        ${QT}::Widgets ${QT}::Network Threads::Threads)
 
     # 卫星天顶图单元自检（独立可执行）：模型数据合理 + 天顶图确实渲染出内容。
     # 不依赖整 App，编译期宏 HAVE_QT_POSITIONING 同样控制卫星源分支。

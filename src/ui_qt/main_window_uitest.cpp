@@ -10,7 +10,7 @@
 #include "map_canvas.h"
 #include "qt_trc.h"
 #include "qt_icon_button.hpp"
-#include "download_dialog.h"
+/* download_dialog 已迁到 src/workbench/，其测试随迁到生产工作台的 UI 自检。 */
 #include "utils/datum.h"        /* datum_label / DATUM_* / GRID_* */
 #include "utils/plat.h"         /* sk_temp_dir */
 #include "settings/settings.h"  /* settings_get_int / settings_set_str … */
@@ -822,64 +822,7 @@ int MainWindow::runUiSelfTest()
         }
     }
 
-    /* ⑯ 下载多级树：已下载/未下载状态判定与树上标注（✓/·）同源。
-     *    构造临时 DownloadDialog（offscreen 下 QDialog 可建），按叶子名查状态：
-     *    已下载省（beijing，products/graph/beijing 存在）应判为已下载；
-     *    不存在的叶子（本机未下载，如 "tokyo"）应判为未下载；
-     *    selectByLeaf("beijing") 必须命中且 currentLeafForTest 返回 beijing。 */
-    {
-        QString gd = QString::fromLocal8Bit(m_a->graph_dir);
-        if (gd.isEmpty()) gd = QStringLiteral("products/graph");
-        QString repo = repoRootFromGraphDir(gd);
-        QString sources = repo + QStringLiteral("/sources");
-        DownloadDialog dlg(sources, repo, this);
-        check(dlg.isLeafDownloaded(QStringLiteral("beijing")) == true,
-              "下载树：已下载省(beijing)状态判定为已下载");
-        check(dlg.isLeafDownloaded(QStringLiteral("tokyo")) == false,
-              "下载树：未下载区域状态判定为未下载");
-        check(dlg.selectByLeaf(QStringLiteral("beijing")) == true,
-              "下载树：selectByLeaf(beijing) 命中");
-        check(dlg.currentLeafForTest() == QStringLiteral("beijing"),
-              "下载树：selectByLeaf 后选中即 beijing 叶子");
-        /* 路径对不上的叶子不应误命中：用本机确实没有的省份名 */
-        check(dlg.selectByLeaf(QStringLiteral("atlantis")) == false,
-              "下载树：不存在的叶子 selectByLeaf 返回 false");
-    }
-
-    /* ⑯b 三态判定的负向对照（2026-11-16 修"源 pbf 存在＝已就绪"）：
-     *    临时 repo 里造三种叶子——
-     *      pbfonly/ 只有 sources/pbfonly-latest.osm.pbf（下了原料没转换）
-     *      empty/   只有空的 products/graph/empty 目录（空壳，早期 bug 会误报就绪）
-     *      ready/   products/graph/ready/manifest.txt（extractor 成功收尾的标记）
-     *    期望 1 / 0 / 2。用假 repo 而不是真 products/，测试不碰真实数据。 */
-    {
-        QTemporaryDir tmp;
-        if (tmp.isValid()) {
-            const QString tr = tmp.path();
-            QDir().mkpath(tr + "/sources");
-            QDir().mkpath(tr + "/products/graph/empty");
-            QDir().mkpath(tr + "/products/graph/ready");
-            QFile pbf(tr + "/sources/pbfonly-latest.osm.pbf");
-            const bool pbfOk = pbf.open(QIODevice::WriteOnly);
-            if (pbfOk) { pbf.write("x", 1); pbf.close(); }
-            QFile man(tr + "/products/graph/ready/manifest.txt");
-            const bool manOk = man.open(QIODevice::WriteOnly);
-            if (manOk) { man.write("x", 1); man.close(); }
-            DownloadDialog d2(tr + "/sources", tr, this);
-            check(d2.leafStateForTest(QStringLiteral("pbfonly")) == 1,
-                  "下载树：只有源 pbf 判为待转换（不得报已就绪）");
-            check(d2.leafStateForTest(QStringLiteral("empty")) == 0,
-                  "下载树：空壳省目录不算已下载");
-            check(d2.leafStateForTest(QStringLiteral("ready")) == 2,
-                  "下载树：manifest 齐全判为已就绪");
-            check(d2.leafStateForTest(QStringLiteral("nothing")) == 0,
-                  "下载树：什么都没有判为未下载");
-            check(d2.isLeafDownloaded(QStringLiteral("pbfonly")) == false,
-                  "下载树：待转换不算已下载（isLeafDownloaded 只认就绪）");
-        } else {
-            check(false, "下载树：临时目录创建失败");
-        }
-    }
+    /* ⑯ 下载多级树测试已随 DownloadDialog 迁出到生产工作台而删除。 */
 
     /* ⑰ 卫星天顶图按钮：可勾选、点击切换 MapCanvas 浮层 + 持久化。
      *    验证：按钮存在且有悬停提示；点（toggled→toggleSatellite）后画布状态翻转、
@@ -987,81 +930,10 @@ int MainWindow::runUiSelfTest()
 }
 
 /* ---------------------------------------------------------------------------
- * 无头下载自检（--dl-test=<geofabrik 叶子>，2026-11-13）
- * 真实网络链路：开下载窗 → 预选叶子 → startDownload（HEAD 取元信息 →
- * Range/多点并行/断点续传 → .part 定稿）→ sync_maps.sh 转换退出。
- * 断言的是「文件真的落盘了 + 转换真的退出 0」——网络下载是纯异步 IO，
- * 截图/像素断言都测不到，只有退出码和文件系统能证明。
- * 网络依赖 ⇒ 不进默认 regress，单独手动跑（可挂 --platform offscreen）。 */
-int MainWindow::runDownloadSelfTest(const QString &leaf)
+ * 无头下载自检（--dl-test）已随 DownloadDialog 迁出到生产工作台而删除。
+ * 网络下载链路由 skedaddle_workbench 的 UI 自检覆盖。 */
+int MainWindow::runDownloadSelfTest(const QString &)
 {
-    /* 与 showDownloadDialog 同源推导 sources 路径（graph_dir → 项目根） */
-    QString gd = QString::fromLocal8Bit(m_a->graph_dir);
-    if (gd.isEmpty()) gd = QStringLiteral("products/graph");
-    const QString repo = repoRootFromGraphDir(gd);
-    const QString target = repo + QStringLiteral("/sources/") + leaf +
-                           QStringLiteral("-latest.osm.pbf");
-
-    if (QFile::exists(target)) {
-        /* 上次测试的成品还在：重跑前应先删（保留它会让本次走"比对远端
-         * → 无更新跳过"路径，测不到下载本身）。这里明确提示后直接通过，
-         * 不静默删除用户数据。 */
-        printf("dl_skip        %s 已存在（先删除该文件再跑下载自检）\n",
-               qUtf8Printable(target));
-        return 0;
-    }
-
-    showDownloadDialog();
-    if (!m_dlDlg || !m_dlDlg->selectByLeaf(leaf)) {
-        printf("ASSERT-FAIL    dl-test: 下载窗里找不到叶子「%s」\n",
-               qUtf8Printable(leaf));
-        return 1;
-    }
-    printf("dl_select      预选 %s\n", qUtf8Printable(leaf));
-    fflush(stdout);
-
-    m_dlDlg->startDownloadForTest();
-
-    /* 事件循环泵网络信号，轮询等定稿 + 转换退出。
-     * 上限 15 分钟：澳门级小区域 <1 分钟；蒙古级（60MB，940 万节点）
-     * 下载 4 分钟 + 转换（含地标表重试）可到 10 分钟，取 15 分钟留余量。 */
-    QElapsedTimer tm;
-    tm.start();
-    const qint64 CAP_MS = 900000;
-    qint64 lastPrt = 0;
-    while (tm.elapsed() < CAP_MS) {
-        QCoreApplication::processEvents(QEventLoop::AllEvents, 100);
-        QThread::msleep(50);
-        if (tm.elapsed() - lastPrt >= 15000) {   /* 每 15s 报一次进度，证明没卡死 */
-            lastPrt = tm.elapsed();
-            printf("dl_wait        %llds\n", tm.elapsed() / 1000);
-            fflush(stdout);
-        }
-        /* 定稿（rename）与 startConvert 在同一调用栈 ⇒ 看到 pbf 出现时
-         * 转换进程必已启动，不存在"进程还没起就误判完成"的窗口。 */
-        if (QFile::exists(target) && !m_dlDlg->isConvertingForTest()) {
-            const QString log = m_dlDlg->logTextForTest();
-            printf("dl_done        %s（%lld 字节，耗时 %llds）\n",
-                   qUtf8Printable(target), (long long)QFileInfo(target).size(),
-                   tm.elapsed() / 1000);
-            if (log.contains(QStringLiteral("aria2")))
-                printf("dl_mode        aria2 多连接\n");
-            else if (log.contains(QStringLiteral("线程并行")))
-                printf("dl_mode        多点传输（4 线程并行）\n");
-            else if (log.contains(QStringLiteral("单流")))
-                printf("dl_mode        单流\n");
-            const int code = m_dlDlg->convertExitForTest();
-            if (code == 0) {
-                printf("ASSERT-OK      dl-test 下载+转换全链路通过\n");
-                return 0;
-            }
-            printf("ASSERT-FAIL    sync_maps.sh 退出码 %d\n", code);
-            printf("---- 下载窗日志 ----\n%s\n", qUtf8Printable(log));
-            return 1;
-        }
-    }
-    printf("ASSERT-FAIL    dl-test 超时（10 分钟）：%s 未出现\n",
-           qUtf8Printable(target));
-    printf("---- 下载窗日志 ----\n%s\n", qUtf8Printable(m_dlDlg->logTextForTest()));
-    return 1;
+    printf("dl_skipped     下载自检已迁到生产工作台（skedaddle_workbench）\n");
+    return 0;
 }

@@ -48,7 +48,7 @@ class QTimer;
 class QToolButton;
 class QWidget;
 class MapCanvas;
-class DownloadDialog;   /* 下载地图对话框（全球 Geofabrik 列表）*/
+/* DownloadDialog 已迁到 src/workbench/，skedaddle 本体不再持有其指针。 */
 class SkSatelliteSource;   /* 真实卫星源（仅 HAVE_QT_POSITIONING 实例化）*/
 class SkNmeaSource;        /* 外部定位信号源（NMEA over TCP/UDP/串口）*/
 
@@ -249,7 +249,7 @@ private:
     QPushButton *m_viaClr   = nullptr;
     QString       m_lastPick;            /* 最近一次选中的地点（按钮提示用） */
     int           m_step_count = -1;     /* 步骤面板增量刷新哨兵 */
-    DownloadDialog *m_dlDlg = nullptr;    /* 下载地图对话框（懒创建） */
+    /* DownloadDialog *m_dlDlg 已随下载功能迁出而删除。 */
     bool          m_covPrompted = false; /* 区域外提示是否已弹过（回到有图才复位）*/
     QString       m_covPromptedLeaf;     /* 上次提示时建议下载的叶子（换区域可再提示） */
 

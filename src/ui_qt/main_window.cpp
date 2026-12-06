@@ -9,7 +9,8 @@
    app_route_profile_* 门面；History / history_* 由 ui/window.h 转出。 */
 #include <QActionGroup>    /* 单选菜单组：不靠 setChecked 递归同步勾选态 */
 #include "settings/settings.h"  /* settings_set_int：切基准后落盘 */
-#include "download_dialog.h"     /* 下载地图对话框（全球 Geofabrik 列表） */
+/* 下载对话框已迁到 src/workbench/（skedaddle_workbench.exe）。
+ * skedaddle 本体不再内嵌下载功能，浏览到无图区时只提示用户打开生产工作台。 */
 #include "i18n/i18n.h"            /* 多语言：i18n_tr / i18n_set_lang / I18nLang */
 #include "nmea_source.h"           /* 外部定位信号源（NMEA over TCP/UDP/串口） */
 #include <QMessageBox>
@@ -571,33 +572,14 @@ int MainWindow::runNoMapPromptForShot()
            pl.nearest_km,
            pl.dl_label[0] ? pl.dl_label : "—");
 
-    /* ① 反查必须给出"该下哪一块"，否则"预选下载"无从谈起 */
+    /* ① 反查必须给出"该下哪一块"（下载功能已迁到生产工作台，这里只验证反查本身） */
     if (!pl.dl_name[0] || !pl.dl_label[0]) {
         printf("ASSERT-FAIL    反查没给出建议下载项（dl_name/dl_label 为空）\n");
         fails++;
+    } else {
+        printf("nomap_reverse  反查建议下载 %s（请到生产工作台下载）\n", pl.dl_name);
     }
-
-    /* ② selectByLeaf 必须真的命中并选中（这是"预选下载"的关键一步） */
-    if (pl.dl_name[0]) {
-        showDownloadDialog();
-        const QString leaf = QString::fromLatin1(pl.dl_name);
-        if (!m_dlDlg || !m_dlDlg->selectByLeaf(leaf)) {
-            printf("ASSERT-FAIL    下载对话框里找不到地区叶子「%s」\n",
-                   pl.dl_name);
-            fails++;
-        } else {
-            /* 选中之后，"将下载的省名"应当等于反查给出的叶子名 —— 这一条把
-             * "找到了但选错行"也拦住（同名叶子在别的国家是可能的）。 */
-            const QString got = m_dlDlg->currentLeafForTest();
-            if (got != leaf) {
-                printf("ASSERT-FAIL    预选到了错的行：期望「%s」实得「%s」\n",
-                       pl.dl_name, got.toUtf8().constData());
-                fails++;
-            } else {
-                printf("nomap_select   预选命中 %s（GitHub 路径已就绪）\n", pl.dl_name);
-            }
-        }
-    }
+    /* ② 原"DownloadDialog::selectByLeaf 预选"断言已随下载对话框迁出而删除。 */
     return fails;
 }
 
@@ -873,45 +855,27 @@ void MainWindow::retranslateUi()
                 d->setWindowTitle(trc("转向指令"));
     }
 
-    /* 下载对话框若开着，一并刷新 */
-    if (m_dlDlg) m_dlDlg->retranslateUi();
+    /* 下载对话框已迁出到生产工作台，skedaddle 本体无需刷新其语言。 */
 
     /* 语言勾选态：语言菜单在 buildMenus 里已按当前 m_lang 重建并勾选，无需此处再设。 */
 }
 
 void MainWindow::showDownloadDialog()
 {
-    /* graph_dir 是 products/graph（或单省目录）；项目根 = graph_dir/../.. ，
-     * sources/ 与 scripts/ 都从根推导，避免依赖进程 cwd。 */
-    QString gd = QString::fromLocal8Bit(m_a->graph_dir);
-    if (gd.isEmpty()) gd = QStringLiteral("products/graph");
-    QString repo    = repoRootFromGraphDir(gd);   /* 兼容单省 graph_dir */
-    QString sources = repo + QStringLiteral("/sources");
-
-    if (!m_dlDlg) {
-        m_dlDlg = new DownloadDialog(sources, repo, this);
-        m_dlDlg->setOnFinished([this](const QString &name) { onMapsDownloaded(name); });
-    }
-    m_dlDlg->show();
-    m_dlDlg->raise();
-    m_dlDlg->activateWindow();
+    /* 下载功能已迁到独立的 skedaddle_workbench.exe（生产工作台）。
+     * skedaddle 本体只负责"加载已生产好的产物"，不再内嵌下载对话框。
+     * 用户点"下载地图"菜单或浏览到无图区时，弹窗提示去打开生产工作台。 */
+    QMessageBox::information(this,
+        QString::fromUtf8("地图下载已迁移"),
+        QString::fromUtf8("请打开独立的「地图生产工作台」(skedaddle_workbench.exe)\n"
+                          "在那里下载 pbf、转换 nmbin、生成等高线与地形栅格。\n\n"
+                          "完成后回到 skedaddle 本体即可加载新地图。"));
 }
-
-/* （2026-11-13）原"需要下载地图"说明弹窗及其文案函数已随"直开下载窗"的
- * 改动一并删除；反查地名仍由 C 核心算好放在 cov_place，--shot-nomap
- * 继续断言"反查 + 预选"这条链路（见 runNoMapPromptForShot）。 */
 
 void MainWindow::promptDownloadOutside()
 {
-    /* 2026-11-13：去掉中间的"需要下载地图"说明弹窗（J 先生要求）——
-     * 浏览到无图区直接开「下载地图」窗。反查到了具体地区（dl_name）就
-     * 顺手预选好那个叶子，省掉"打开列表再自己找一遍"；没反查到
-     * （境外/省表未覆盖）⇒ 退化成只打开列表。
-     * 反查结果来自 C 核心（coverage_locate 给国家/省，label_nearest_admin
-     * 给市/区），与地图顶部横幅读的是**同一份** CovPlace ⇒ 不会漂移。 */
+    /* 浏览到无图区：不再直接打开下载窗（已迁出），改为提示打开生产工作台。 */
     showDownloadDialog();
-    const QString leaf = QString::fromLatin1(m_a->cov_place.dl_name);
-    if (!leaf.isEmpty() && m_dlDlg) m_dlDlg->selectByLeaf(leaf);
 }
 
 void MainWindow::onMapsDownloaded(const QString &name)
