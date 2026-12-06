@@ -18,6 +18,7 @@
 #include <QHBoxLayout>
 #include <QProcess>
 #include <QDir>
+#include <QFile>
 #include <QFileDialog>
 #include <QInputDialog>
 #include <QLineEdit>
@@ -266,6 +267,9 @@ void WorkbenchWindow::runCli(QProcess **proc, QPushButton *btn, QTextEdit *log,
  * Tab ②：PBF 转 NMBin
  *   调 build_rel/skedaddle_graph_extract.exe --out=<省目录> <pbf>
  *   省名 = pbf 文件名去掉 -latest.osm.pbf / .osm.pbf 后缀
+ *
+ *   转换成功后自动触发 Tab ③ 的三步流水线（SRTM→等高线→地形栅格），
+ *   bbox 从刚生成的 manifest.txt 自动读取——实现"下载 pbf → 一键全生产"。
  * ------------------------------------------------------------------------- */
 void WorkbenchWindow::onConvertClicked()
 {
@@ -288,46 +292,78 @@ void WorkbenchWindow::onConvertClicked()
     QStringList args;
     args << "--out=" + outDir << pbfPath;
 
-    runCli(&m_convertProc, m_convertBtn, m_convertLog, prog, args, m_repo);
+    /* 转换成功 → 刷新省列表 → 自动触发流水线 */
+    runCli(&m_convertProc, m_convertBtn, m_convertLog, prog, args, m_repo,
+           [this, outDir, province](bool ok) {
+        if (!ok) {
+            m_convertLog->append(tr("✗ 转换失败，流水线未触发"));
+            return;
+        }
+        m_convertLog->append(tr("✓ 转换完成，刷新省列表并自动进入下一步"));
+        refreshGraphList();
+
+        /* 从刚生成的 manifest 读 bbox */
+        const QString bbox = readBboxFromManifest(outDir);
+        if (bbox.isEmpty()) {
+            m_convertLog->append(tr("⚠ manifest 里没有 bbox，跳过自动流水线（请到 Tab ③ 手动触发）"));
+            return;
+        }
+        m_convertLog->append(tr("已从 manifest 读取 bbox：%1，启动流水线").arg(bbox));
+
+        /* 切到 Tab ③ 让用户看到日志，并启动流水线 */
+        m_tabs->setCurrentIndex(2);   /* Tab ③ = index 2 */
+        runContoursPipeline(province, bbox);
+    });
 }
 
 /* ---------------------------------------------------------------------------
- * Tab ③：生成等高线（三步自动串联）
- *   1) python tools/download_srtm.py --bbox=<省bbox> --out=<省>/srtm/
- *   2) build_rel/skedaddle_gen_contours.exe --out-dir=<省> --hgt-dir=<省>/srtm/ --bbox=<省bbox>
- *   3) build_rel/skedaddle_gen_terrain.exe --out-dir=<省>/terrain --hgt-dir=<省>/srtm/
- *
- *   实现要点（参考 Qt 多线程经验）：
- *   - 每步 onDone(true) 自动触发下一步，任何一步失败则中止流水线并打日志。
- *   - 上下文（provDir/bbox/hgtDir/terrDir）全部固化在 lambda 捕获链里，不读 UI。
- *   - 第三步复用 m_contoursProc（同一流水线延续），日志统一输出到 m_contoursLog。
- *   - bbox 让用户手填（QInputDialog）；后续可从 nmbin 的 manifest 自动读取。
+ * readBboxFromManifest：从省目录的 manifest.txt 读 bbox_e7。
+ *   manifest 行格式："bbox_e7   lat_min lon_min lat_max lon_max"（e7 整数）
+ *   返回十进制字符串 "lat0,lon0,lat1,lon1"（6 位小数，避免精度损失）。
+ *   读不到返回空字符串。
  * ------------------------------------------------------------------------- */
-void WorkbenchWindow::onContoursClicked()
+QString WorkbenchWindow::readBboxFromManifest(const QString &provDir)
 {
-    auto *item = m_graphList->currentItem();
-    if (!item) {
-        QMessageBox::warning(this, tr("未选中"), tr("请先在列表里选中一个省目录"));
-        return;
+    QFile mf(provDir + "/manifest.txt");
+    if (!mf.open(QIODevice::ReadOnly | QIODevice::Text))
+        return QString();
+    const auto lines = QString::fromUtf8(mf.readAll()).split('\n');
+    mf.close();
+
+    for (const QString &ln : lines) {
+        if (!ln.startsWith("bbox_e7")) continue;
+        const auto parts = ln.simplified().split(' ', Qt::SkipEmptyParts);
+        /* 期望：["bbox_e7", "lat_min_e7", "lon_min_e7", "lat_max_e7", "lon_max_e7"] */
+        if (parts.size() < 5) return QString();
+        bool ok1, ok2, ok3, ok4;
+        const int lat_min = parts[1].toInt(&ok1);
+        const int lon_min = parts[2].toInt(&ok2);
+        const int lat_max = parts[3].toInt(&ok3);
+        const int lon_max = parts[4].toInt(&ok4);
+        if (!(ok1 && ok2 && ok3 && ok4)) return QString();
+        /* e7 → 十进制（6 位小数足够 SRTM 瓦片选择） */
+        return QString::asprintf("%.6f,%.6f,%.6f,%.6f",
+            lat_min / 1e7, lon_min / 1e7, lat_max / 1e7, lon_max / 1e7);
     }
-    const QString province = item->text();
+    return QString();
+}
+
+/* ---------------------------------------------------------------------------
+ * runContoursPipeline：三步流水线（SRTM→等高线→地形栅格）。
+ *   bboxStr 形如 "22.0,113.0,26.0,118.0"，由调用方准备好。
+ *   上下文（provDir/bbox/hgtDir/terrDir）固化在 lambda 捕获链里。
+ * ------------------------------------------------------------------------- */
+void WorkbenchWindow::runContoursPipeline(const QString &province, const QString &bbox)
+{
     const QString provDir  = m_graphRoot + "/" + province;
-
-    /* 简化：bbox 让用户输入（"lat0,lon0,lat1,lon1"） */
-    bool ok = false;
-    const QString bbox = QInputDialog::getText(this, tr("省 bbox"),
-        tr("输入 %1 的 bbox（lat0,lon0,lat1,lon1）：").arg(province),
-        QLineEdit::Normal, "22.0,113.0,26.0,118.0", &ok);
-    if (!ok || bbox.isEmpty()) return;
-
-    const QString hgtDir = provDir + "/srtm";
-    const QString terrDir = provDir + "/terrain";
+    const QString hgtDir   = provDir + "/srtm";
+    const QString terrDir  = provDir + "/terrain";
     QDir().mkpath(hgtDir);
     QDir().mkpath(terrDir);
 
-    m_contoursLog->append(tr("=== 流水线：%1 ===").arg(province));
+    m_contoursLog->append(tr("=== 流水线：%1（bbox=%2）===").arg(province, bbox));
 
-    /* 第三步：gen_terrain（等高线成功后自动触发） */
+    /* 第三步：gen_terrain */
     auto step3 = [this, provDir, hgtDir, terrDir]() {
         m_contoursLog->append(tr("=== 第三步：生成地形栅格 ==="));
         const QString prog = m_repo + "/build_rel/skedaddle_gen_terrain.exe";
@@ -342,7 +378,7 @@ void WorkbenchWindow::onContoursClicked()
         });
     };
 
-    /* 第二步：gen_contours（SRTM 下载成功后自动触发） */
+    /* 第二步：gen_contours */
     auto step2 = [this, provDir, hgtDir, bbox, step3]() {
         m_contoursLog->append(tr("=== 第二步：生成等高线 ==="));
         const QString prog = m_repo + "/build_rel/skedaddle_gen_contours.exe";
@@ -361,7 +397,7 @@ void WorkbenchWindow::onContoursClicked()
         });
     };
 
-    /* 第一步：下载 SRTM。成功后自动触发第二步。 */
+    /* 第一步：下载 SRTM */
     const QString py = "python";
     QStringList args1;
     args1 << m_repo + "/tools/download_srtm.py"
@@ -376,6 +412,36 @@ void WorkbenchWindow::onContoursClicked()
             m_contoursLog->append(tr("✗ SRTM 下载失败，流水线中止"));
         }
     });
+}
+
+/* ---------------------------------------------------------------------------
+ * Tab ③：生成等高线（入口）
+ *   优先从 manifest.txt 自动读 bbox；读不到才弹 QInputDialog 让用户手填。
+ * ------------------------------------------------------------------------- */
+void WorkbenchWindow::onContoursClicked()
+{
+    auto *item = m_graphList->currentItem();
+    if (!item) {
+        QMessageBox::warning(this, tr("未选中"), tr("请先在列表里选中一个省目录"));
+        return;
+    }
+    const QString province = item->text();
+    const QString provDir  = m_graphRoot + "/" + province;
+
+    /* 优先自动读 manifest */
+    QString bbox = readBboxFromManifest(provDir);
+    if (bbox.isEmpty()) {
+        /* 读不到 → 弹框让用户手填 */
+        bool ok = false;
+        bbox = QInputDialog::getText(this, tr("省 bbox"),
+            tr("manifest 里没找到 %1 的 bbox，请手动输入（lat0,lon0,lat1,lon1）：").arg(province),
+            QLineEdit::Normal, "22.0,113.0,26.0,118.0", &ok);
+        if (!ok || bbox.isEmpty()) return;
+    } else {
+        m_contoursLog->append(tr("已从 manifest 自动读取 bbox：%1").arg(bbox));
+    }
+
+    runContoursPipeline(province, bbox);
 }
 
 /* ---------------------------------------------------------------------------

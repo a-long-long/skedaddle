@@ -51,6 +51,14 @@ private:
     /* 扫描 products/graph 下的省目录，填到 listWidget。 */
     void refreshGraphList();
 
+    /* 从省目录的 manifest.txt 读 bbox_e7，转成 "lat0,lon0,lat1,lon1" 十进制字符串。
+     * 读不到（文件不存在 / 字段缺失）返回空字符串。 */
+    QString readBboxFromManifest(const QString &provDir);
+
+    /* 启动 Tab ③ 的三步流水线（SRTM→等高线→地形栅格）。
+     * bboxStr 形如 "22.0,113.0,26.0,118.0"；由调用方负责准备好。 */
+    void runContoursPipeline(const QString &province, const QString &bboxStr);
+
     /* ---- UI 组件 ---- */
     QTabWidget   *m_tabs      = nullptr;
     DownloadDialog *m_dlDlg   = nullptr;   /* Tab ①：下载对话框（懒创建） */
