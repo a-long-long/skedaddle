@@ -215,10 +215,13 @@ void WorkbenchWindow::refreshGraphList()
 
 /* ---------------------------------------------------------------------------
  * runCli：统一的 CLI 异步运行器
+ *   onDone 非空时：进程退出码 0 → onDone(true)，否则 onDone(false)。
+ *   流水线串联（如 Tab ③ 下载 SRTM 后自动跑 gen_contours）靠这个回调。
  * ------------------------------------------------------------------------- */
 void WorkbenchWindow::runCli(QProcess **proc, QPushButton *btn, QTextEdit *log,
                              const QString &program, const QStringList &args,
-                             const QString &workdir)
+                             const QString &workdir,
+                             std::function<void(bool success)> onDone)
 {
     if (*proc && (*proc)->state() != QProcess::NotRunning) {
         log->append(tr("⚠ 已有进程在跑，请先等它结束"));
@@ -241,8 +244,9 @@ void WorkbenchWindow::runCli(QProcess **proc, QPushButton *btn, QTextEdit *log,
         log->append(QString::fromLocal8Bit(p->readAllStandardError()));
     });
     connect(p, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
-            this, [this, p, btn, log](int code, QProcess::ExitStatus st) {
+            this, [this, p, proc, btn, log, onDone](int code, QProcess::ExitStatus st) {
         btn->setEnabled(true);
+        const bool ok = (st != QProcess::CrashExit && code == 0);
         if (st == QProcess::CrashExit)
             log->append(tr("✗ 进程崩溃"));
         else if (code != 0)
@@ -250,7 +254,9 @@ void WorkbenchWindow::runCli(QProcess **proc, QPushButton *btn, QTextEdit *log,
         else
             log->append(tr("✓ 完成"));
         log->append(QString());   /* 空行分隔 */
+        *proc = nullptr;          /* 复位调用方持有的指针 */
         p->deleteLater();
+        if (onDone) onDone(ok);
     });
 
     p->start(program, args);
@@ -286,11 +292,14 @@ void WorkbenchWindow::onConvertClicked()
 }
 
 /* ---------------------------------------------------------------------------
- * Tab ③：生成等高线
+ * Tab ③：生成等高线（自动串联两步）
  *   1) python tools/download_srtm.py --bbox=<省bbox> --out=<省>/srtm/
  *   2) build_rel/skedaddle_gen_contours.exe --out-dir=<省> --hgt-dir=<省>/srtm/ --bbox=<省bbox>
  *
- *   简化版：bbox 让用户手填（QInputDialog）；后续可从 nmbin 的 manifest 读。
+ *   实现要点（参考 Qt 多线程经验）：
+ *   - 第一步 onDone(true) 时自动触发第二步，失败则中止流水线并打日志。
+ *   - 上下文（provDir/bbox/hgtDir）全部固化在 lambda 捕获里，不读 UI 控件当前状态。
+ *   - bbox 让用户手填（QInputDialog）；后续可从 nmbin 的 manifest 自动读取。
  * ------------------------------------------------------------------------- */
 void WorkbenchWindow::onContoursClicked()
 {
@@ -312,16 +321,34 @@ void WorkbenchWindow::onContoursClicked()
     const QString hgtDir = provDir + "/srtm";
     QDir().mkpath(hgtDir);
 
-    /* 第一步：下载 SRTM */
-    const QString py = "python";
-    QStringList args;
-    args << m_repo + "/tools/download_srtm.py"
-         << "--bbox=" + bbox << "--out=" + hgtDir;
-    m_contoursLog->append(tr("=== 第一步：下载 SRTM .hgt ==="));
-    runCli(&m_contoursProc, m_contoursBtn, m_contoursLog, py, args, m_repo);
+    m_contoursLog->append(tr("=== 流水线：%1 ===").arg(province));
 
-    /* TODO: 等第一步进程结束后再自动触发第二步（gen_contours）。
-     * 现在简化为用户手动再点一次——后续用 finished 信号链起来。 */
+    /* 第一步：下载 SRTM。成功后自动触发第二步。 */
+    const QString py = "python";
+    QStringList args1;
+    args1 << m_repo + "/tools/download_srtm.py"
+          << "--bbox=" + bbox << "--out=" + hgtDir;
+
+    /* 第二步（lambda 捕获所有上下文，不读 UI） */
+    auto step2 = [this, provDir, hgtDir, bbox]() {
+        m_contoursLog->append(tr("=== 第二步：生成等高线 ==="));
+        const QString prog = m_repo + "/build_rel/skedaddle_gen_contours.exe";
+        QStringList args2;
+        args2 << "--out-dir=" + provDir
+              << "--hgt-dir=" + hgtDir
+              << "--bbox=" + bbox;
+        runCli(&m_contoursProc, m_contoursBtn, m_contoursLog, prog, args2, m_repo);
+    };
+
+    runCli(&m_contoursProc, m_contoursBtn, m_contoursLog, py, args1, m_repo,
+           [this, step2](bool success) {
+        if (success) {
+            m_contoursLog->append(tr("✓ SRTM 下载完成，自动进入下一步"));
+            step2();
+        } else {
+            m_contoursLog->append(tr("✗ SRTM 下载失败，流水线中止"));
+        }
+    });
 }
 
 /* ---------------------------------------------------------------------------

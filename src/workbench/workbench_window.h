@@ -13,6 +13,7 @@
 #define SK_WORKBENCH_WINDOW_H
 
 #include <QMainWindow>
+#include <functional>
 
 class QTabWidget;
 class QListWidget;
@@ -37,10 +38,13 @@ private slots:
     void onTerrainClicked();
 
 private:
-    /* 统一的 CLI 异步运行器：禁用按钮、起进程、实时日志、结束恢复按钮。 */
+    /* 统一的 CLI 异步运行器：禁用按钮、起进程、实时日志、结束恢复按钮。
+     * onDone 可选：进程退出码为 0 时调 onDone(true)，否则 onDone(false)。
+     * 用于多步流水线自动串联（如：下载 SRTM 成功后自动跑 gen_contours）。 */
     void runCli(QProcess **proc, QPushButton *btn, QTextEdit *log,
                 const QString &program, const QStringList &args,
-                const QString &workdir);
+                const QString &workdir,
+                std::function<void(bool success)> onDone = nullptr);
 
     /* 扫描 sources 目录下的 .osm.pbf 文件，填到 listWidget。 */
     void refreshPbfList();
