@@ -170,6 +170,7 @@ set(MAP_SRCS
     src/map/autobuild.c
     src/map/coverage.c
     src/map/map_view.c
+    src/map/nm_read.c
     src/map/tileidx.c
     src/map/gpx.c)
 set(ROUTE_SRCS
@@ -509,6 +510,10 @@ sk_link_tool(skedaddle_pbfmap_check skedaddle_map skedaddle_route skedaddle_sear
 # via=way 转向限制形态探针（调研用）
 add_executable(skedaddle_restr_probe tools/restr_probe.c)
 sk_link_tool(skedaddle_restr_probe)
+
+# nm_open() 读取端验证
+add_executable(skedaddle_nm_read_test tools/nm_read_test.c)
+sk_link_tool(skedaddle_nm_read_test skedaddle_map)
 
 add_executable(skedaddle_graph_extract tools/graph_extract.c)
 sk_link_tool(skedaddle_graph_extract skedaddle_map skedaddle_route skedaddle_search skedaddle_render skedaddle_ui)
