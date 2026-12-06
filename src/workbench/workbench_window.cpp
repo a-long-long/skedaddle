@@ -19,6 +19,7 @@
 #include <QProcess>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QFileDialog>
 #include <QInputDialog>
 #include <QLineEdit>
@@ -162,6 +163,37 @@ WorkbenchWindow::WorkbenchWindow(QWidget *parent)
         m_tabs->addTab(page, tr("④ 生成地形栅格"));
     }
 
+    /* ====== Tab ⑤：打包成 .nm ====== */
+    {
+        auto *page = new QWidget;
+        auto *lay = new QVBoxLayout(page);
+
+        auto *hint = new QLabel(tr(
+            "把已加工的省目录打包成单文件 .nm：\n"
+            "routing 不压缩（热数据），disp tile zstd 压缩，bbox 写入 header。\n"
+            "输出到 products/maps/<省>.nm。"), page);
+        m_packList = new QListWidget(page);
+        m_packBtn  = new QPushButton(tr("打包选中省 → .nm"), page);
+        m_packLog  = new QTextEdit(page);
+        m_packLog->setReadOnly(true);
+        m_packLog->setMaximumHeight(200);
+
+        auto *row = new QHBoxLayout;
+        auto *refreshBtn = new QPushButton(tr("刷新列表"), page);
+        connect(refreshBtn, &QPushButton::clicked, this, &WorkbenchWindow::refreshGraphList);
+        row->addWidget(refreshBtn);
+        row->addStretch();
+
+        connect(m_packBtn, &QPushButton::clicked, this, &WorkbenchWindow::onPackClicked);
+
+        lay->addWidget(hint);
+        lay->addLayout(row);
+        lay->addWidget(m_packList, 1);
+        lay->addWidget(m_packBtn);
+        lay->addWidget(m_packLog);
+        m_tabs->addTab(page, tr("⑤ 打包成 .nm"));
+    }
+
     /* 启动时扫一遍列表 */
     refreshPbfList();
     refreshGraphList();
@@ -202,6 +234,7 @@ void WorkbenchWindow::refreshPbfList()
 void WorkbenchWindow::refreshGraphList()
 {
     m_graphList->clear();
+    if (m_packList) m_packList->clear();
     QDir dir(m_graphRoot);
     if (!dir.exists()) {
         m_contoursLog->append(tr("⚠ products/graph/ 目录不存在：%1").arg(m_graphRoot));
@@ -210,6 +243,7 @@ void WorkbenchWindow::refreshGraphList()
     const auto subdirs = dir.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
     for (const QString &d : subdirs) {
         m_graphList->addItem(d);
+        if (m_packList) m_packList->addItem(d);
     }
     m_contoursLog->append(tr("已扫描 products/graph/，发现 %1 个省目录").arg(subdirs.size()));
 }
@@ -467,4 +501,38 @@ void WorkbenchWindow::onTerrainClicked()
          << "--hgt-dir=" + hgtDir;
 
     runCli(&m_terrainProc, m_terrainBtn, m_terrainLog, prog, args, m_repo);
+}
+
+/* ---------------------------------------------------------------------------
+ * Tab ⑤：打包成 .nm
+ *   调 build_rel/skedaddle_nm_pack.exe --in=<省目录> --out=products/maps/<省>.nm
+ * ------------------------------------------------------------------------- */
+void WorkbenchWindow::onPackClicked()
+{
+    auto *item = m_packList->currentItem();
+    if (!item) {
+        QMessageBox::warning(this, tr("未选中"), tr("请先在列表里选中一个省目录"));
+        return;
+    }
+    const QString province = item->text();
+    const QString inDir    = m_graphRoot + "/" + province;
+
+    QDir mapsDir(m_repo + "/products/maps");
+    if (!mapsDir.exists()) mapsDir.mkpath(".");
+    const QString outFile = mapsDir.absolutePath() + "/" + province + ".nm";
+
+    const QString prog = m_repo + "/build_rel/skedaddle_nm_pack.exe";
+    QStringList args;
+    args << "--in=" + inDir << "--out=" + outFile;
+
+    runCli(&m_packProc, m_packBtn, m_packLog, prog, args, m_repo,
+           [this, outFile](bool ok) {
+        if (ok) {
+            QFileInfo fi(outFile);
+            m_packLog->append(tr("✓ 已生成 %1（%2 MB）")
+                .arg(outFile).arg(fi.size() / 1024.0 / 1024.0, 0, 'f', 1));
+        } else {
+            m_packLog->append(tr("✗ 打包失败"));
+        }
+    });
 }

@@ -1,10 +1,11 @@
-/* workbench_window.h — skedaddle_workbench 的主窗口（4 Tab 布局）。
+/* workbench_window.h — skedaddle_workbench 的主窗口（5 Tab 布局）。
  *
- * 4 个 Tab：
+ * 5 个 Tab：
  *   ① 下载 PBF     —— 嵌入迁移来的 DownloadDialog
  *   ② PBF 转 NMBin —— 列 sources 目录下的 .osm.pbf，按钮调 graph_extract.exe
  *   ③ 生成等高线   —— 列 products/graph 下的省目录，按钮调 download_srtm.py + gen_contours.exe
  *   ④ 生成地形栅格 —— 同上，按钮调 gen_terrain.exe
+ *   ⑤ 打包成 .nm   —— 列 products/graph 下的省目录，按钮调 nm_pack.exe
  *
  * 所有 CLI 调用走 QProcess 异步（不阻塞 UI 线程）；按钮点击后禁用、
  * 进程结束后恢复（状态闭环，参考 Qt 多线程经验教训）。
@@ -36,6 +37,8 @@ private slots:
     void onContoursClicked();
     /* ---- Tab ④：生成地形栅格 ---- */
     void onTerrainClicked();
+    /* ---- Tab ⑤：打包成 .nm ---- */
+    void onPackClicked();
 
 private:
     /* 统一的 CLI 异步运行器：禁用按钮、起进程、实时日志、结束恢复按钮。
@@ -79,6 +82,12 @@ private:
     QPushButton   *m_terrainBtn  = nullptr;
     QTextEdit     *m_terrainLog  = nullptr;
     QProcess      *m_terrainProc = nullptr;
+
+    /* Tab ⑤ */
+    QListWidget   *m_packList    = nullptr;
+    QPushButton   *m_packBtn     = nullptr;
+    QTextEdit     *m_packLog     = nullptr;
+    QProcess      *m_packProc    = nullptr;
 
     /* ---- 路径约定 ---- */
     QString m_repo;      /* 项目根（含 sources/ products/ tools/ scripts/） */
