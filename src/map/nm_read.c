@@ -418,3 +418,24 @@ int nm_wrap_to_nmbin(NmFile *nf, uint32_t kind, uint32_t rec_size,
     nf->size = 0;
     return 0;
 }
+
+/* 2b：从 disp 段按需解压 tile 文件并 wrap NMBinFile。
+ * 内部：解压 buffer（含完整 NAVMBIN header）→ 复用 nm_wrap_to_nmbin 的解析逻辑。 */
+int nm_disp_load_nmbin(const NmMap *m, const char *name, NMBinFile *out)
+{
+    if (!m || !name || !out) return -1;
+    uint8_t *buf = NULL; uint32_t sz = 0;
+    if (nm_disp_decompress(m, name, &buf, &sz) != 0) return -1;
+
+    /* 复用 nm_wrap_to_nmbin 的解析：临时包一个 NmFile */
+    NmFile nf;
+    nf.data = buf; nf.size = sz;
+    int rc = nm_wrap_to_nmbin(&nf, 0, 0, out);
+    if (rc != 0) {
+        /* nm_wrap_to_nmbin 失败时没接管 buf，手动 free */
+        free(buf);
+        return -1;
+    }
+    /* nm_wrap_to_nmbin 成功已 free(buf) 并置 nf.data=NULL */
+    return 0;
+}

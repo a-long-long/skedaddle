@@ -81,6 +81,14 @@ const NmFile *nm_contour_find(const NmMap *m, const char *name);
 int  nm_wrap_to_nmbin(NmFile *nf, uint32_t kind, uint32_t rec_size,
                        NMBinFile *out);
 
+/* 2b：从 disp 段按需解压一个 tile 文件并包装成 NMBinFile。
+ * name: 如 "t_123_456.areas" / "disp.idx"
+ * 解压后 buffer 含完整 NAVMBIN header，本函数解析 header + 跳过 512B 元数据区，
+ * copy 记录区到新 malloc 给 out->data（mapped=0）。
+ * 返回 0 成功，-1 找不到/解压失败/不是 NMBin 格式。
+ * 调用方用 nmbin_close(out) 释放（会 free out->data）。 */
+int  nm_disp_load_nmbin(const NmMap *m, const char *name, NMBinFile *out);
+
 #ifdef __cplusplus
 }
 #endif

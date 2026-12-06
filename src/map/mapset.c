@@ -84,26 +84,77 @@ static void src_close(MapSrc *s)
 
 /* 解析 disp.idx 的网格参数。成功（该省有 disp.idx 且格式合法）返回 0，
  * 并把 tile_e7/lat0/lon0/ncols/nrows 存进 s、置 has_disp_tiles=1；
- * 失败（无 disp.idx 或解析错误）返回 -1，调用方回退到整省 nmbin。 */
+ * 失败（无 disp.idx 或解析错误）返回 -1，调用方回退到整省 nmbin。
+ *
+ * .nm 模式（s->nm != NULL）：disp.idx 从 disp 段解压，不走文件路径。 */
 static int disp_open(MapSrc *s)
 {
-    char p[4096];
-    snprintf(p, sizeof(p), "%s/disp.idx", s->dir);
-    FILE *f = fopen(p, "rb");
-    if (!f) return -1;
+    /* 2b：.nm 模式——从 disp 段解压 disp.idx 文本 */
+    char *idx_text = NULL; size_t idx_sz = 0;
+    if (s->nm) {
+        uint8_t *buf = NULL; uint32_t sz = 0;
+        if (nm_disp_decompress(s->nm, "disp.idx", &buf, &sz) != 0) return -1;
+        idx_text = (char *)buf;
+        idx_sz = sz;
+        /* 加 \0 终止（fgets 风格按行解析） */
+        if (idx_sz > 0 && idx_text[idx_sz - 1] != '\n') {
+            /* 重分配 + \0 */
+            char *nb = realloc(idx_text, idx_sz + 1);
+            if (!nb) { free(idx_text); return -1; }
+            idx_text = nb;
+            idx_text[idx_sz] = '\0';
+        } else if (idx_sz > 0) {
+            /* 已有 \n，追加 \0 */
+            char *nb = realloc(idx_text, idx_sz + 1);
+            if (!nb) { free(idx_text); return -1; }
+            idx_text = nb;
+            idx_text[idx_sz] = '\0';
+        }
+    }
+
     int got = 0;
-    char line[256];
     int64_t tile_e7 = 0, lat0 = 0, lon0 = 0;
     long ncols = 0, nrows = 0;
-    while (fgets(line, sizeof(line), f)) {
-        if (sscanf(line, "tile_e7 %" PRId64, &tile_e7) == 1) continue;
-        if (sscanf(line, "lat0 %" PRId64, &lat0) == 1) continue;
-        if (sscanf(line, "lon0 %" PRId64, &lon0) == 1) continue;
-        if (sscanf(line, "ncols %ld", &ncols) == 1) continue;
-        if (sscanf(line, "nrows %ld", &nrows) == 1) continue;
-        if (strncmp(line, "ntiles", 6) == 0) { got = 1; break; }
+
+    if (s->nm) {
+        /* 按行解析内存文本 */
+        char *p = idx_text;
+        char *end = idx_text + idx_sz;
+        /* 逐行（\n 分隔） */
+        while (p < end) {
+            char *nl = memchr(p, '\n', (size_t)(end - p));
+            size_t linelen = nl ? (size_t)(nl - p) : (size_t)(end - p);
+            /* 行内截断到 256 */
+            char line[256];
+            if (linelen >= sizeof(line)) linelen = sizeof(line) - 1;
+            memcpy(line, p, linelen);
+            line[linelen] = '\0';
+            if (sscanf(line, "tile_e7 %" PRId64, &tile_e7) == 1) { p += linelen + 1; continue; }
+            if (sscanf(line, "lat0 %" PRId64, &lat0) == 1) { p += linelen + 1; continue; }
+            if (sscanf(line, "lon0 %" PRId64, &lon0) == 1) { p += linelen + 1; continue; }
+            if (sscanf(line, "ncols %ld", &ncols) == 1) { p += linelen + 1; continue; }
+            if (sscanf(line, "nrows %ld", &nrows) == 1) { p += linelen + 1; continue; }
+            if (strncmp(line, "ntiles", 6) == 0) { got = 1; break; }
+            p += linelen + 1;
+        }
+        free(idx_text);
+    } else {
+        /* 目录模式：读 <dir>/disp.idx 文件 */
+        char p[4096];
+        snprintf(p, sizeof(p), "%s/disp.idx", s->dir);
+        FILE *f = fopen(p, "rb");
+        if (!f) return -1;
+        char line[256];
+        while (fgets(line, sizeof(line), f)) {
+            if (sscanf(line, "tile_e7 %" PRId64, &tile_e7) == 1) continue;
+            if (sscanf(line, "lat0 %" PRId64, &lat0) == 1) continue;
+            if (sscanf(line, "lon0 %" PRId64, &lon0) == 1) continue;
+            if (sscanf(line, "ncols %ld", &ncols) == 1) continue;
+            if (sscanf(line, "nrows %ld", &nrows) == 1) continue;
+            if (strncmp(line, "ntiles", 6) == 0) { got = 1; break; }
+        }
+        fclose(f);
     }
-    fclose(f);
     if (!got || ncols <= 0 || nrows <= 0 || tile_e7 <= 0) return -1;
     s->has_disp_tiles = 1;
     s->disp_tile_e7 = tile_e7;
@@ -151,35 +202,88 @@ static int src_load_disp_tiles(MapSrc *s, const int32_t eb[4])
     if (!need) return -1;
     uint64_t sig = 0;
 
-    char idxp[4096];
-    snprintf(idxp, sizeof(idxp), "%s/disp.idx", s->dir);
-    FILE *f = fopen(idxp, "rb");
-    if (!f) { free(need); src_free_disp(s); return -1; }
+    /* 2b：.nm 模式——disp.idx 从 disp 段解压；目录模式——读文件 */
+    char *idx_text = NULL; size_t idx_sz = 0;
+    FILE *f = NULL;
+    if (s->nm) {
+        uint8_t *buf = NULL; uint32_t sz = 0;
+        if (nm_disp_decompress(s->nm, "disp.idx", &buf, &sz) != 0) {
+            free(need); src_free_disp(s); return -1;
+        }
+        idx_text = (char *)buf;
+        idx_sz = sz;
+        /* 追加 \0 */
+        char *nb = realloc(idx_text, idx_sz + 1);
+        if (!nb) { free(idx_text); free(need); src_free_disp(s); return -1; }
+        idx_text = nb;
+        idx_text[idx_sz] = '\0';
+    } else {
+        char idxp[4096];
+        snprintf(idxp, sizeof(idxp), "%s/disp.idx", s->dir);
+        f = fopen(idxp, "rb");
+        if (!f) { free(need); src_free_disp(s); return -1; }
+    }
     char line[256];
     int in_list = 0;
-    while (fgets(line, sizeof(line), f)) {
-        if (strncmp(line, "ntiles", 6) == 0) { in_list = 1; continue; }
-        if (!in_list) continue;
-        long c, r;
-        if (sscanf(line, "%ld %ld", &c, &r) != 2) continue;
-        if (c < 0 || r < 0 || c >= ncols || r >= nrows) continue;
-        /* tile (c,r)：列=纬度、行=经度（与 write_disp_tiles 一致） */
-        int32_t tla0 = (int32_t)(la0 + (int64_t)c * te7);
-        int32_t tla1 = (int32_t)(la0 + ((int64_t)c + 1) * te7);
-        int32_t tlo0 = (int32_t)(lo0 + (int64_t)r * te7);
-        int32_t tlo1 = (int32_t)(lo0 + ((int64_t)r + 1) * te7);
-        if (tla1 < eb[0] || tlo1 < eb[1] || tla0 > eb[2] || tlo0 > eb[3]) continue;
-        if (nneed >= cap) {
-            cap *= 2;
-            int32_t *t = realloc(need, (size_t)cap * 2 * sizeof(int32_t));
-            if (!t) { fclose(f); free(need); src_free_disp(s); return -1; }
-            need = t;
+    /* 行迭代器：.nm 用内存文本，目录用 fgets */
+    char *p = idx_text;
+    char *end = idx_text ? idx_text + idx_sz : NULL;
+    for (;;) {
+        /* 取下一行 */
+        if (s->nm) {
+            if (p >= end) break;
+            char *nl = memchr(p, '\n', (size_t)(end - p));
+            size_t linelen = nl ? (size_t)(nl - p) : (size_t)(end - p);
+            if (linelen >= sizeof(line)) linelen = sizeof(line) - 1;
+            memcpy(line, p, linelen);
+            line[linelen] = '\0';
+            size_t advance = linelen + 1;
+            /* 复用下面 fgets 的解析逻辑——但这里不能 continue，要显式走解析 */
+            if (strncmp(line, "ntiles", 6) == 0) { in_list = 1; p += advance; continue; }
+            if (!in_list) { p += advance; continue; }
+            long c, r;
+            if (sscanf(line, "%ld %ld", &c, &r) != 2) { p += advance; continue; }
+            if (c < 0 || r < 0 || c >= ncols || r >= nrows) { p += advance; continue; }
+            int32_t tla0 = (int32_t)(la0 + (int64_t)c * te7);
+            int32_t tla1 = (int32_t)(la0 + ((int64_t)c + 1) * te7);
+            int32_t tlo0 = (int32_t)(lo0 + (int64_t)r * te7);
+            int32_t tlo1 = (int32_t)(lo0 + ((int64_t)r + 1) * te7);
+            if (tla1 < eb[0] || tlo1 < eb[1] || tla0 > eb[2] || tlo0 > eb[3]) { p += advance; continue; }
+            if (nneed >= cap) {
+                cap *= 2;
+                int32_t *t = realloc(need, (size_t)cap * 2 * sizeof(int32_t));
+                if (!t) { free(idx_text); free(need); src_free_disp(s); return -1; }
+                need = t;
+            }
+            need[2 * nneed] = (int32_t)c; need[2 * nneed + 1] = (int32_t)r; nneed++;
+            sig ^= (((uint64_t)(unsigned)(c * 0x9E3779B1u)) << 1) ^
+                   ((uint64_t)(unsigned)(r * 0x85EBCA77u));
+            p += advance;
+        } else {
+            /* 目录模式 fgets */
+            if (!fgets(line, sizeof(line), f)) break;
+            if (strncmp(line, "ntiles", 6) == 0) { in_list = 1; continue; }
+            if (!in_list) continue;
+            long c, r;
+            if (sscanf(line, "%ld %ld", &c, &r) != 2) continue;
+            if (c < 0 || r < 0 || c >= ncols || r >= nrows) continue;
+            int32_t tla0 = (int32_t)(la0 + (int64_t)c * te7);
+            int32_t tla1 = (int32_t)(la0 + ((int64_t)c + 1) * te7);
+            int32_t tlo0 = (int32_t)(lo0 + (int64_t)r * te7);
+            int32_t tlo1 = (int32_t)(lo0 + ((int64_t)r + 1) * te7);
+            if (tla1 < eb[0] || tlo1 < eb[1] || tla0 > eb[2] || tlo0 > eb[3]) continue;
+            if (nneed >= cap) {
+                cap *= 2;
+                int32_t *t = realloc(need, (size_t)cap * 2 * sizeof(int32_t));
+                if (!t) { fclose(f); free(need); src_free_disp(s); return -1; }
+                need = t;
+            }
+            need[2 * nneed] = (int32_t)c; need[2 * nneed + 1] = (int32_t)r; nneed++;
+            sig ^= (((uint64_t)(unsigned)(c * 0x9E3779B1u)) << 1) ^
+                   ((uint64_t)(unsigned)(r * 0x85EBCA77u));
         }
-        need[2 * nneed] = (int32_t)c; need[2 * nneed + 1] = (int32_t)r; nneed++;
-        sig ^= (((uint64_t)(unsigned)(c * 0x9E3779B1u)) << 1) ^
-               ((uint64_t)(unsigned)(r * 0x85EBCA77u));
     }
-    fclose(f);
+    if (s->nm) free(idx_text); else fclose(f);
     sig = (sig << 32) | (uint64_t)(unsigned)nneed;
 
     if (nneed == 0) {
@@ -203,12 +307,28 @@ static int src_load_disp_tiles(MapSrc *s, const int32_t eb[4])
     for (int k = 0; k < nneed; k++) {
         int32_t c = need[2 * k], r = need[2 * k + 1];
         char pa[4096], pl[4096], pp[4096];
-        snprintf(pa, sizeof(pa), "%s/t_%ld_%ld.areas", s->dir, (long)c, (long)r);
-        snprintf(pl, sizeof(pl), "%s/t_%ld_%ld.lines", s->dir, (long)c, (long)r);
-        snprintf(pp, sizeof(pp), "%s/t_%ld_%ld.polyrefs", s->dir, (long)c, (long)r);
+        /* 2b：.nm 模式 tile 文件名（无目录前缀）；目录模式走文件路径 */
+        char ta[64], tl[64], tp[64];
+        snprintf(ta, sizeof(ta), "t_%ld_%ld.areas", (long)c, (long)r);
+        snprintf(tl, sizeof(tl), "t_%ld_%ld.lines", (long)c, (long)r);
+        snprintf(tp, sizeof(tp), "t_%ld_%ld.polyrefs", (long)c, (long)r);
+        if (!s->nm) {
+            snprintf(pa, sizeof(pa), "%s/%s", s->dir, ta);
+            snprintf(pl, sizeof(pl), "%s/%s", s->dir, tl);
+            snprintf(pp, sizeof(pp), "%s/%s", s->dir, tp);
+        }
         NMBinFile A, L, P;
         memset(&A, 0, sizeof(A)); memset(&L, 0, sizeof(L)); memset(&P, 0, sizeof(P));
-        if (nmbin_open(pa, &A) != 0 || nmbin_open(pl, &L) != 0 || nmbin_open(pp, &P) != 0) {
+        int rc_open;
+        if (s->nm) {
+            /* 2b：.nm 模式——从 disp 段按需解压 tile 文件 */
+            rc_open = nm_disp_load_nmbin(s->nm, ta, &A) != 0 ||
+                      nm_disp_load_nmbin(s->nm, tl, &L) != 0 ||
+                      nm_disp_load_nmbin(s->nm, tp, &P);
+        } else {
+            rc_open = nmbin_open(pa, &A) != 0 || nmbin_open(pl, &L) != 0 || nmbin_open(pp, &P);
+        }
+        if (rc_open) {
             nmbin_close(&A); nmbin_close(&L); nmbin_close(&P);
             fail++; continue;
         }
@@ -417,14 +537,18 @@ static int src_open_from_nm(MapSrc *s, const char *nm_path)
         }
     }
 
-    /* disp 段：has_disp_tiles=1 表示 tile 按需解压（2b 接 nm_disp_decompress） */
-    s->has_disp_tiles = (nm->n_disp > 0) ? 1 : 0;
-    s->has_features = 0;   /* 等 set_view 加载 tile 后再置 1 */
-    s->has_tiles = 0;      /* .nm 里 tiles.bin/edgelist.bin 归 disp 段（非 routing），2b 再接 */
-
+    /* 2b：disp 段——先置 s->nm，再调 disp_open() 从 disp.idx 解压网格参数 */
     s->nm = nm;
-    printf("图集: %s 从 .nm 加载（%u routing / %u disp / %u contour）\n",
-           s->name, nm->n_routing, nm->n_disp, nm->n_contour);
+    s->has_disp_tiles = 0;
+    s->has_features = 0;
+    s->has_tiles = 0;
+    if (disp_open(s) != 0) {
+        /* disp.idx 解析失败：无 tile 模式（后续回退整省） */
+        s->has_disp_tiles = 0;
+    }
+
+    printf("图集: %s 从 .nm 加载（%u routing / %u disp / %u contour, tiles=%d）\n",
+           s->name, nm->n_routing, nm->n_disp, nm->n_contour, s->has_disp_tiles);
     return 0;
 }
 

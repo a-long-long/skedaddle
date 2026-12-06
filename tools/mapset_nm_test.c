@@ -46,6 +46,20 @@ int main(int argc, char **argv)
                lat / 1e7, lon / 1e7, lat, lon);
     }
 
+    /* 2b：调 mapset_set_view 触发 disp tile 按需解压 */
+    printf("--- 调 mapset_set_view（北京视口） ---\n");
+    int32_t vb[4] = { 395000000, 1160000000, 405000000, 1170000000 };  /* s w n e */
+    mapset_set_view(&ms, vb);
+    printf("set_view 后:\n");
+    for (int i = 0; i < ms.n; i++) {
+        const MapSrc *s = &ms.srcs[i];
+        printf("  [%d] %s has_disp_tiles=%d has_features=%d areas=%llu lines=%llu polyrefs=%llu\n",
+               i, s->name, s->has_disp_tiles, s->has_features,
+               (unsigned long long)s->areas.hdr.rec_count,
+               (unsigned long long)s->lines.hdr.rec_count,
+               (unsigned long long)s->polyrefs.hdr.rec_count);
+    }
+
     mapset_free(&ms);
     printf("✓ mapset_free 完成\n");
     return 0;
