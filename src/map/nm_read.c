@@ -340,24 +340,81 @@ void nm_close(NmMap *m)
 }
 
 /* 2a：把 NmFile 内存块包装成 NMBinFile（mapped=0, malloc 模式）
- * 所有权转移：NmFile.data 指针给 NMBinFile.data，NmFile.data 置 NULL 防止 double-free */
-int nm_wrap_to_nmbin(const NmFile *nf, uint32_t kind, uint32_t rec_size,
+ *
+ * ★ 关键：解压后的 buffer 是完整的 NMBin 文件（含 128B header + 字段表）。
+ *   必须解析 header 算出 min_meta = 128 + 24*n_fields，data = buf + min_meta，
+ *   而不是把整个 buffer 当 data（否则首字段读到的是 header 字节，全错）。
+ *
+ * 所有权转移：buf 指针给 NMBinFile（后续 nmbin_close 会 free）。
+ * 但 data 指向 buf 内部偏移，nmbin_close free(buf) 即可（不能 free data）。
+ * mapped=0 模式下 nmbin_close 调 free(f->data)——所以让 f->data = buf（基址），
+ * f->data_len = payload_bytes；实际 data 区偏移通过 hdr.rec_size 等已声明。
+ *
+ * 等等——重读 nmbin_close：if (!mapped && data) free(data)。所以 data 必须是
+ * malloc 基址。我们额外用 payload_off 字段？没有这个字段。
+ *
+ * 解决：malloc 一块新的 payload 区（copy 记录区），原 buf free 掉。
+ * 简单但安全。 */
+int nm_wrap_to_nmbin(NmFile *nf, uint32_t kind, uint32_t rec_size,
                      NMBinFile *out)
 {
     if (!nf || !nf->data || !out) return -1;
     memset(out, 0, sizeof(*out));
 
-    memcpy(out->hdr.magic, "NMBIN", 5);
-    out->hdr.version    = 1;
-    out->hdr.kind       = kind;
-    out->hdr.rec_size   = rec_size;
-    out->hdr.rec_count  = (uint64_t)nf->size / rec_size;
-    out->hdr.payload_bytes = nf->size;
+    /* 解析 NMBin header（解压 buffer 开头） */
+    const uint8_t *buf = (const uint8_t *)nf->data;
+    size_t buf_len = nf->size;
 
-    out->data      = nf->data;
-    out->data_len  = nf->size;
+    /* 校验 magic："NAVMBIN\x01" 8 字节 */
+    if (buf_len < 128 || memcmp(buf, "NAVMBIN\x01", 8) != 0) {
+        /* 不是 NMBin 格式——直接当 raw data 用（兜底） */
+        memcpy(out->hdr.magic, "NAVMBIN", 7);
+        out->hdr.magic[7] = 1;
+        out->hdr.version    = 1;
+        out->hdr.kind       = kind;
+        out->hdr.rec_size   = rec_size;
+        out->hdr.rec_count  = (uint64_t)buf_len / rec_size;
+        out->hdr.payload_bytes = buf_len;
+        out->data      = (uint8_t *)buf;   /* 去掉 const */
+        out->data_len  = buf_len;
+        out->mapped    = 0;
+        nf->data = NULL;
+        nf->size = 0;
+        return 0;
+    }
+
+    /* 直接解析 NMBinHeader 字段（跟 binfmt.c bytes_to_hdr 同布局） */
+    NMBinHeader h;
+    memset(&h, 0, sizeof(h));
+    memcpy(h.magic, buf, 8);
+    h.version       = rd_u32(buf + 8);
+    h.kind          = rd_u32(buf + 12);
+    h.rec_size      = rd_u32(buf + 16);
+    h.rec_count     = (uint64_t)rd_u32(buf + 20) | ((uint64_t)rd_u32(buf + 24) << 32);
+    h.n_fields      = rd_u32(buf + 28);
+    h.flags         = rd_u32(buf + 32);
+    h.payload_bytes = (uint64_t)rd_u32(buf + 36) | ((uint64_t)rd_u32(buf + 40) << 32);
+
+    /* min_meta = 128 + 24 * NMBIN_MAX_FIELDS(16) = 512（不是 n_fields！）
+     * binfmt.c nmbin_open 用的是 min_meta = NMBIN_HDR_BYTES + NMBIN_FIELD_BYTES * NMBIN_MAX_FIELDS */
+    size_t min_meta = 128 + 24 * 16;
+    if (buf_len < min_meta) return -1;
+
+    /* copy 记录区到新 malloc（nmbin_close 会 free 它） */
+    size_t payload_len = buf_len - min_meta;
+    uint8_t *payload = malloc(payload_len ? payload_len : 1);
+    if (!payload) return -1;
+    memcpy(payload, buf + min_meta, payload_len);
+
+    /* 填充 NMBinFile：复用 header 的 kind/rec_size/rec_count */
+    out->hdr = h;
+    out->data      = payload;
+    out->data_len  = payload_len;
     out->mapped    = 0;
     out->mmap_base = NULL;
 
+    free(nf->data);
+    nf->data = NULL;
+    nf->size = 0;
     return 0;
 }

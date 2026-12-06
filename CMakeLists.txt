@@ -515,6 +515,9 @@ sk_link_tool(skedaddle_restr_probe)
 add_executable(skedaddle_nm_read_test tools/nm_read_test.c)
 sk_link_tool(skedaddle_nm_read_test skedaddle_map)
 
+add_executable(skedaddle_mapset_nm_test tools/mapset_nm_test.c)
+sk_link_tool(skedaddle_mapset_nm_test skedaddle_map)
+
 add_executable(skedaddle_graph_extract tools/graph_extract.c)
 sk_link_tool(skedaddle_graph_extract skedaddle_map skedaddle_route skedaddle_search skedaddle_render skedaddle_ui)
 

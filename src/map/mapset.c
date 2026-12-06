@@ -72,6 +72,9 @@ static void src_close(MapSrc *s)
     free(s->area_bbox);
     free(s->line_bbox);
     free(s->contour_bbox);
+    /* 2a-2：.nm 模式——routing/contour 内存块所有权已转移给 NMBinFile，
+     * nmbin_close 会 free。这里只需 nm_close 释放 mmap 句柄 + disp_toc 数组。 */
+    if (s->nm) { nm_close(s->nm); free(s->nm); s->nm = NULL; }
     memset(s, 0, sizeof(*s));
 }
 
@@ -325,6 +328,106 @@ static int tiles_index_ok(const NMBinFile *t)
 
 /* 只打开文件、不碰身份（name/dir/bbox/dup_of/loaded 由调用方保持）。
  * 重载走这个，身份不变；首次打开由 src_open 先置身份再调它。 */
+
+/* 2a-2：从 .nm 单文件加载 routing/contour 段到 MapSrc。
+ * nm_path: .nm 文件路径（如 products/maps/beijing.nm）。
+ * s->dir 设为 .nm 文件所在目录（disp.idx / manifest.txt 查找路径复用）。
+ * 成功：s->nm 持有 NmMap 句柄，routing 内存块所有权转移给 s->nodes/edges/...。
+ * 失败返回 -1，s->nm 仍为 NULL。 */
+static int src_open_from_nm(MapSrc *s, const char *nm_path)
+{
+    if (s->dmap_inflight) return -1;
+    s->dmap_failed    = 0;
+    s->unload_pending = 0;
+
+    NmMap *nm = calloc(1, sizeof(NmMap));
+    if (!nm) return -1;
+    char err[256] = {0};
+    if (nm_open(nm_path, nm, err, sizeof(err)) != 0) {
+        fprintf(stderr, "图集: %s nm_open 失败: %s\n", s->name, err);
+        free(nm);
+        return -1;
+    }
+
+    /* 从路径派生目录（.nm 所在目录），s->name 由调用方先设好 */
+    char *slash = strrchr(nm_path, '/');
+    if (!slash) slash = strrchr(nm_path, '\\');
+    if (slash) {
+        size_t dirlen = (size_t)(slash - nm_path);
+        if (dirlen >= sizeof(s->dir)) dirlen = sizeof(s->dir) - 1;
+        memcpy(s->dir, nm_path, dirlen);
+        s->dir[dirlen] = 0;
+    } else {
+        strncpy(s->dir, ".", sizeof(s->dir) - 1);
+    }
+
+    /* bbox 直接用 header 的（manifest 不再读） */
+    s->bbox[0] = nm->bbox_s;
+    s->bbox[1] = nm->bbox_w;
+    s->bbox[2] = nm->bbox_n;
+    s->bbox[3] = nm->bbox_e;
+
+    /* routing 段：nodes/edges/restrictions/lanes/lane_names */
+    const NmFile *nodes  = nm_routing_find(nm, "nodes.bin");
+    const NmFile *edges  = nm_routing_find(nm, "edges.bin");
+    const NmFile *restrictions = nm_routing_find(nm, "restrictions.bin");
+    const NmFile *lanes  = nm_routing_find(nm, "lanes.bin");
+    const NmFile *lane_names = nm_routing_find(nm, "lane_names.bin");
+
+    if (!nodes || !edges || !nodes->data || !edges->data) {
+        fprintf(stderr, "图集: %s .nm 缺 nodes/edges\n", s->name);
+        nm_close(nm); free(nm);
+        return -1;
+    }
+    /* 所有权转移：NmFile.data → NMBinFile.data（mapped=0，nmbin_close 会 free） */
+    nm_wrap_to_nmbin((NmFile *)nodes, NMBIN_KIND_NODES, SK_NODE_BYTES, &s->nodes);
+    nm_wrap_to_nmbin((NmFile *)edges, NMBIN_KIND_EDGES, SK_EDGE_BYTES, &s->edges);
+
+    s->has_restr = 0;
+    if (restrictions && restrictions->data) {
+        if (nm_wrap_to_nmbin((NmFile *)restrictions, NMBIN_KIND_RESTRICTIONS, 8, &s->restrictions) == 0)
+            s->has_restr = 1;
+    }
+
+    /* contour 段：beijing_contours.bin / beijing_contour_pts.bin / beijing_contour_polyrefs.bin
+     * .nm 里文件名没有 <省名>_ 前缀，按 nm_contour_find 直接找。 */
+    const NmFile *contours = nm_contour_find(nm, "contours.bin");
+    if (!contours) contours = nm_contour_find(nm, "beijing_contours.bin");
+    const NmFile *cpts = nm_contour_find(nm, "contour_pts.bin");
+    if (!cpts) cpts = nm_contour_find(nm, "beijing_contour_pts.bin");
+    const NmFile *cpoly = nm_contour_find(nm, "contour_polyrefs.bin");
+    if (!cpoly) cpoly = nm_contour_find(nm, "beijing_contour_polyrefs.bin");
+
+    s->has_contours = 0;
+    if (contours && contours->data && cpts && cpts->data && cpoly && cpoly->data) {
+        if (nm_wrap_to_nmbin((NmFile *)contours, NMBIN_KIND_CONTOURS, SK_LINE_BYTES, &s->contours) == 0 &&
+            nm_wrap_to_nmbin((NmFile *)cpts, NMBIN_KIND_CONTOUR_PTS, 8, &s->contour_pts) == 0 &&
+            nm_wrap_to_nmbin((NmFile *)cpoly, NMBIN_KIND_CONTOUR_POLYREFS, 4, &s->contour_polyrefs) == 0) {
+            s->has_contours = 1;
+        }
+    }
+
+    /* lanes / lane_names（.nm 里 lanes.bin 是 u32 转向串 id 数组） */
+    s->has_lanes = 0;
+    if (lanes && lanes->data && lane_names && lane_names->data) {
+        if (nm_wrap_to_nmbin((NmFile *)lanes, NMBIN_KIND_LANES, 4, &s->lanes) == 0) {
+            /* lane_names.bin 是 NamePool 格式，不是 NMBinFile——.nm 里暂时直接按文件处理
+             * 但 NamePool 没有 nm 模式入口，先跳过（2b 再补） */
+            s->has_lanes = 1;
+        }
+    }
+
+    /* disp 段：has_disp_tiles=1 表示 tile 按需解压（2b 接 nm_disp_decompress） */
+    s->has_disp_tiles = (nm->n_disp > 0) ? 1 : 0;
+    s->has_features = 0;   /* 等 set_view 加载 tile 后再置 1 */
+    s->has_tiles = 0;      /* .nm 里 tiles.bin/edgelist.bin 归 disp 段（非 routing），2b 再接 */
+
+    s->nm = nm;
+    printf("图集: %s 从 .nm 加载（%u routing / %u disp / %u contour）\n",
+           s->name, nm->n_routing, nm->n_disp, nm->n_contour);
+    return 0;
+}
+
 static int src_open_files(MapSrc *s)
 {
     /* ★ 在途解码 ⇒ worker 正在读 s->nodes：绝不能在这里换映射，也不能拆 pin。
@@ -744,6 +847,39 @@ static int mapset_add(MapSet *ms, const char *dir, const char *name)
     return 0;
 }
 
+/* 2a-2：从 .nm 文件加载一个省 */
+static int mapset_add_from_nm(MapSet *ms, const char *nm_path, const char *name)
+{
+    if (ms->n == ms->cap) {
+        int ncap = ms->cap ? ms->cap * 2 : 8;
+        MapSrc *ns = realloc(ms->srcs, (size_t)ncap * sizeof(MapSrc));
+        if (!ns) return -1;
+        ms->srcs = ns;
+        ms->cap = ncap;
+    }
+    MapSrc *s = &ms->srcs[ms->n];
+    memset(s, 0, sizeof(*s));
+    s->dup_of = -1;
+    snprintf(s->name, sizeof(s->name), "%s", name);
+    if (src_open_from_nm(s, nm_path) != 0) return -1;
+    s->loaded = 1;
+
+    if (ms->n == 0) {
+        memcpy(ms->bbox, s->bbox, sizeof(ms->bbox));
+    } else {
+        if (s->bbox[0] < ms->bbox[0]) ms->bbox[0] = s->bbox[0];
+        if (s->bbox[1] < ms->bbox[1]) ms->bbox[1] = s->bbox[1];
+        if (s->bbox[2] > ms->bbox[2]) ms->bbox[2] = s->bbox[2];
+        if (s->bbox[3] > ms->bbox[3]) ms->bbox[3] = s->bbox[3];
+    }
+    ms->n++;
+    printf("图集: + %-12s 节点 %-10llu 边 %-10llu (nm)\n",
+           s->name,
+           (unsigned long long)s->nodes.hdr.rec_count,
+           (unsigned long long)s->edges.hdr.rec_count);
+    return 0;
+}
+
 static int cmp_str(const void *a, const void *b)
 {
     return strcmp(*(const char *const *)a, *(const char *const *)b);
@@ -757,8 +893,28 @@ int mapset_load(MapSet *ms, const char *graph_dir)
     ms->dmap_mtx = sk_mutex_create();
     ms->job_prov = -1;
 
-    /* 单省目录：下面直接有 nodes.bin */
+    /* 2a-2：.nm 单文件——graph_dir 直接就是 products/maps/<省>.nm */
     char p[4096];
+    size_t glen = strlen(graph_dir);
+    if (glen > 3 && strcmp(graph_dir + glen - 3, ".nm") == 0 && sk_file_exists(graph_dir)) {
+        /* 文件名剥掉 .nm 当省名（beijing.nm → beijing） */
+        char nm_name[256];
+        const char *base = sk_base_name(graph_dir);
+        size_t blen = strlen(base);
+        if (blen > 3 && strcmp(base + blen - 3, ".nm") == 0) {
+            snprintf(nm_name, sizeof(nm_name), "%.*s", (int)(blen - 3), base);
+        } else {
+            snprintf(nm_name, sizeof(nm_name), "%s", base);
+        }
+        if (mapset_add_from_nm(ms, graph_dir, nm_name) != 0) {
+            fprintf(stderr, "图集: %s 加载失败\n", graph_dir);
+            return -1;
+        }
+        detect_duplicates(ms);
+        return 0;
+    }
+
+    /* 单省目录：下面直接有 nodes.bin */
     if (sk_path_join(p, sizeof(p), graph_dir, "nodes.bin") == 0 &&
         sk_file_exists(p)) {
         const char *nm = sk_base_name(graph_dir);
@@ -769,7 +925,7 @@ int mapset_load(MapSet *ms, const char *graph_dir)
         return 0;
     }
 
-    /* 父目录：扫描含 manifest.txt 的子目录。目录枚举顺序由文件系统决定，
+    /* 父目录：扫描含 manifest.txt 的子目录 + *.nm 文件。目录枚举顺序由文件系统决定，
        先收集名字再排序，保证加载顺序（以及日志）可复现。 */
     char **names = NULL;
     int nn = 0, cap = 0;
@@ -787,6 +943,20 @@ int mapset_load(MapSet *ms, const char *graph_dir)
         if (strstr(de, ".tmp.")) continue;
         if (strstr(de, ".old.")) continue;
         if (sk_path_join(p, sizeof(p), graph_dir, de) != 0) continue;
+
+        /* 2a-2：.nm 单文件（按文件处理，不走 manifest.txt 检测） */
+        size_t dl = strlen(de);
+        if (dl > 3 && strcmp(de + dl - 3, ".nm") == 0) {
+            if (nn == cap) {
+                cap = cap ? cap * 2 : 16;
+                char **t = realloc(names, (size_t)cap * sizeof(char *));
+                if (!t) break;
+                names = t;
+            }
+            names[nn++] = sk_strdup(de);
+            continue;
+        }
+
         if (!sk_is_dir(p)) continue;
         char mf[4096];
         if (sk_path_join(mf, sizeof(mf), p, "manifest.txt") != 0) continue;
@@ -802,15 +972,23 @@ int mapset_load(MapSet *ms, const char *graph_dir)
     sk_dir_close(d);
 
     if (nn == 0) {
-        fprintf(stderr, "图集: %s 下没有含 manifest.txt 的省目录\n", graph_dir);
+        fprintf(stderr, "图集: %s 下没有含 manifest.txt 的省目录或 .nm 文件\n", graph_dir);
         return -1;
     }
     qsort(names, (size_t)nn, sizeof(char *), cmp_str);
 
     int ok = 0;
     for (int i = 0; i < nn; i++) {
-        if (sk_path_join(p, sizeof(p), graph_dir, names[i]) == 0 &&
-            mapset_add(ms, p, names[i]) == 0) ok++;
+        size_t nl = strlen(names[i]);
+        if (sk_path_join(p, sizeof(p), graph_dir, names[i]) != 0) continue;
+        if (nl > 3 && strcmp(names[i] + nl - 3, ".nm") == 0) {
+            /* .nm 文件：剥掉后缀当省名 */
+            char nm_name[256];
+            snprintf(nm_name, sizeof(nm_name), "%.*s", (int)(nl - 3), names[i]);
+            if (mapset_add_from_nm(ms, p, nm_name) == 0) ok++;
+        } else {
+            if (mapset_add(ms, p, names[i]) == 0) ok++;
+        }
         free(names[i]);
     }
     free(names);

@@ -4,6 +4,7 @@
 #include "map/binfmt.h"
 #include "map/pbfmap.h"
 #include "map/namepool.h"   /* NamePool / name_pool_open·close：省名池与车道名池（PLAN.md §53 R1 下沉至此） */
+#include "map/nm_read.h"    /* NmMap：.nm 单文件格式句柄 */
 #include "utils/plat.h"     /* SkMutex：后台解码线程的锁 */
 
 /* 多省图集：一次加载 products/graph 下的所有省，渲染时按 bbox 裁剪。
@@ -85,6 +86,12 @@ typedef struct {
     uint8_t  *dareas, *dlines, *dpoly;   /* 拼接缓冲（手动 malloc/free） */
     size_t    dea, del, depo;             /* 三个缓冲当前字节数 */
     int64_t   disp_sig;      /* 上次拼接的 tile 集合签名，避免每帧重建 */
+
+    /* ---- .nm 单文件模式（2a-2）----
+     * s->nm != NULL 时，本省从 <省名>.nm 加载（routing 内存块所有权已转移
+     * 给下面的 NMBinFile，disp tile 通过 nm_disp_decompress() 按需解压）。
+     * s->dir 仍然是 .nm 文件所在的目录（disp.idx / t_X_Y.* 等查找路径）。 */
+    NmMap    *nm;             /* nm_open() 句柄；NULL = 目录模式 */
 } MapSrc;
 
 typedef struct {

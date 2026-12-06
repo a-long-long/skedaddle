@@ -76,8 +76,9 @@ const NmFile *nm_contour_find(const NmMap *m, const char *name);
 
 /* 2a：把 NmFile 内存块包装成 NMBinFile（mapped=0, malloc 模式）
  * rec_size: 每条记录字节数（nodes=20, edges=18, osm_ids=8）
+ * 所有权转移：nf->data 接管给 NMBinFile.data，nf->data 置 NULL。
  * 返回 0 成功 */
-int  nm_wrap_to_nmbin(const NmFile *nf, uint32_t kind, uint32_t rec_size,
+int  nm_wrap_to_nmbin(NmFile *nf, uint32_t kind, uint32_t rec_size,
                        NMBinFile *out);
 
 #ifdef __cplusplus
