@@ -292,6 +292,16 @@ void MainWindow::startGpsAutoDetect()
         if (m_extBtn) {
             QSignalBlocker blk(m_extBtn);
             m_extBtn->setChecked(true);
+            /* UI 反馈：自动探测到并接管了一个用户没配置过的源。
+             * 项目无状态栏，最小侵入做法是把「外部信号」按钮的 tooltip 改成
+             * 说明当前是哪个口、怎么来的，鼠标悬停即见；按钮点亮本身已是视觉信号。 */
+            m_extBtn->setToolTip(
+                QString::fromUtf8("外部信号（已自动接入：%1%2）\n"
+                                   "程序启动时探测到该 %3 的 NMEA 数据并自动接管。\n"
+                                   "如需更换源，右键菜单或点此按钮断开后重新配置。")
+                    .arg(device,
+                         isBt ? QString::fromUtf8("（蓝牙GPS）") : QString(),
+                         isBt ? QString::fromUtf8("蓝牙串口") : QString::fromUtf8("串口")));
         }
         app_persist_settings(m_a);
         connectExt();
