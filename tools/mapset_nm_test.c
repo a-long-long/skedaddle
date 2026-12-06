@@ -173,7 +173,20 @@ int main(int argc, char **argv)
         RouteOpts opts = { .bidir = 0 };
         Router *r = router_create(&ms, &opts);
         if (r) {
-            /* 直接用 node 0 → node 1484006（首节点出边 to）验证路由引擎 */
+            /* 打印起点/终点吸附候选列表 */
+            RNode A[8], B[8];
+            double DA[8], DB[8];
+            int na = router_nearest_k(r, 39.9060, 116.3889, A, 8, DA);
+            int nb = router_nearest_k(r, 39.8652, 116.3786, B, 8, DB);
+            printf("吸附起点候选(%d): ", na);
+            for (int i = 0; i < na && i < 8; i++)
+                printf("[%u/%u %.0fm] ", A[i].prov, A[i].node, DA[i]);
+            printf("\n吸附终点候选(%d): ", nb);
+            for (int i = 0; i < nb && i < 8; i++)
+                printf("[%u/%u %.0fm] ", B[i].prov, B[i].node, DB[i]);
+            printf("\n");
+
+            /* 验证路由引擎：node0→node1484006（首节点出边 to）连通 */
             RouteResult rr;
             RNode from = { 0, 0 };
             RNode to = { 0, 1484006 };
