@@ -80,7 +80,7 @@ private:
     /* 句子类型（GGA/RMC/GSV/GSA）+ 字段处理；返回是否刷新。 */
     bool handleGGA(const char *body, const char *end, int sys);
     bool handleRMC(const char *body, const char *end, int sys);
-    bool handleGSV(const char *body, const char *end, int sys);
+    bool handleGSV(const char *body, const char *end, int sys, bool isGnTalker);
     bool handleGSA(const char *body, const char *end, int sys);
 
     SkNmeaFix m_fix;

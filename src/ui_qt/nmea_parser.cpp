@@ -30,8 +30,23 @@ int SkNmeaParser::talkerToSys(const char *t, size_t n)
     if (a == 'G' && b == 'A') return SKN_GAL;
     if (a == 'B' && b == 'D') return SKN_BDS;   /* BD = 北斗 */
     if (a == 'G' && b == 'B') return SKN_BDS;   /* GB = 北斗（部分接收机） */
-    /* GN = 多系统混合：默认归 GPS 着色（GN GSV 不携带系统信息）。 */
+    /* GN = 多系统混合 talker：句子本身没有系统字段（NMEA 4.1 标准），
+     * handleGSV 里按 PRN 号段给每颗星单独反推 system（见 prnToSysForGn）。 */
     return SKN_GPS;
+}
+
+/* GN 混合句的 PRN 号段反推：GN GSV 没有系统字段，只能靠 PRN 号段猜。
+ * 主流接收机（u-blox M8/M9、和芯星通、华大）发 GN GSV 时，号段有强规律：
+ *   · 北斗 BDS：PRN 33-64 是**独占段**（GPS/GLONASS/Galileo 都不用这段）
+ *   · GPS：PRN 1-32
+ *   · GLONASS：PRN 1-24（与 GPS 重叠，不反推，保留默认 GPS）
+ *   · Galileo：PRN 1-36（与 GPS 重叠，不反推，保留默认 GPS）
+ * 重叠的号段不反推（猜错会把 GLONASS 星染成 GPS，比全染 GPS 更误导）；
+ * 只反推北斗独占段——这是 GN GSV 里最常见的"应该染成北斗色"的星。 */
+static int prnToSysForGn(int prn)
+{
+    if (prn >= 33 && prn <= 64) return SKN_BDS;   /* 北斗独占段 */
+    return SKN_GPS;                                /* 其余保持默认 */
 }
 
 bool SkNmeaParser::parseCoord(const char *v, size_t n, char dir, double *out)
@@ -163,7 +178,9 @@ bool SkNmeaParser::feed(const char *line, size_t len)
 
     if (isGGA) return handleGGA(body, bodyEnd, sys);
     if (isRMC) return handleRMC(body, bodyEnd, sys);
-    if (isGSV) return handleGSV(body, bodyEnd, sys);
+    /* GN 混合 talker：GSV 里每颗星要按 PRN 号段单独反推 system（见 handleGSV）。 */
+    bool isGnTalker = (hdrLeft >= 2 && hdr[0] == 'G' && hdr[1] == 'N');
+    if (isGSV) return handleGSV(body, bodyEnd, sys, isGnTalker);
     if (isGSA) return handleGSA(body, bodyEnd, sys);
     return false;
 }
@@ -232,7 +249,7 @@ bool SkNmeaParser::handleRMC(const char *body, const char *end, int sys)
     return gotPos;
 }
 
-bool SkNmeaParser::handleGSV(const char *body, const char *end, int sys)
+bool SkNmeaParser::handleGSV(const char *body, const char *end, int sys, bool isGnTalker)
 {
     std::vector<std::string> f;
     tokenize(body, end, f);
@@ -243,9 +260,12 @@ bool SkNmeaParser::handleGSV(const char *body, const char *end, int sys)
     if (total <= 0) total = 1;
     if (num <= 0) num = 1;
 
-    GsvBuf &gb = m_gsv[sys];
+    /* GN 混合句的多段缓冲用独立 key（SKN_SYS_N）：它一组里混了多系统的星，
+     * 不能跟真 GPS 句的 buf 共用槽（否则 num==1 时会清掉真 GPS 的累积）。 */
+    int bufKey = isGnTalker ? SKN_SYS_N : sys;
+    GsvBuf &gb = m_gsv[bufKey];
     if (num == 1) gb.sats.clear();
-    gb.total = total; gb.num = num; gb.sys = sys;
+    gb.total = total; gb.num = num; gb.sys = bufKey;
 
     /* 从字段 3 起，每 4 个一组：PRN, elev, az, snr。
      * NMEA GSV 字段布局（body 已去掉 "GPGSV," 头）：
@@ -259,7 +279,11 @@ bool SkNmeaParser::handleGSV(const char *body, const char *end, int sys)
         double snr = 0; parseFieldD(f, (size_t)i + 3, &snr);
         if (prn <= 0) continue;
         SkNmeaSat s;
-        s.prn = (int)prn; s.system = sys; s.elevation = el; s.azimuth = az;
+        s.prn = (int)prn;
+        /* ★ GN 混合句：按 PRN 号段给每颗星单独定 system（否则全被染成 GPS）。
+         *   真 talker 句（GP/BD/GL/GA）整组就是同一系统，直接用 sys。 */
+        s.system = isGnTalker ? prnToSysForGn((int)prn) : sys;
+        s.elevation = el; s.azimuth = az;
         s.snr = snr; s.in_use = false;
         gb.sats.push_back(s);
     }
