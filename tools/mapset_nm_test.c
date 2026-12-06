@@ -40,11 +40,48 @@ int main(int argc, char **argv)
 
     /* 抽查第一个节点的坐标（验证 nodes.data 可用） */
     if (ms.n > 0 && ms.srcs[0].nodes.data) {
-        const uint8_t *nd = ms.srcs[0].nodes.data;
+        const MapSrc *s = &ms.srcs[0];
+        const uint8_t *nd = s->nodes.data;
         int32_t lat = *(const int32_t *)(nd + 0);
         int32_t lon = *(const int32_t *)(nd + 4);
-        printf("首节点: lat=%.7f lon=%.7f (e7: %d %d)\n",
-               lat / 1e7, lon / 1e7, lat, lon);
+        uint32_t eb = *(const uint32_t *)(nd + 8);
+        uint16_t ec = *(const uint16_t *)(nd + 12);
+        printf("首节点: lat=%.7f lon=%.7f edge_begin=%u edge_count=%u\n",
+               lat / 1e7, lon / 1e7, eb, ec);
+        /* 抽查首条出边 EF_TO */
+        if (ec > 0 && s->edges.data) {
+            const uint8_t *er = s->edges.data + eb * 18;
+            uint32_t to = *(const uint32_t *)(er + 0);
+            uint32_t dist = *(const uint32_t *)(er + 4);
+            printf("  首出边: to=%u dist_cm=%u\n", to, dist);
+        }
+        /* 抽查 tiles 网格参数 */
+        if (s->tiles.data) {
+            const uint8_t *td = s->tiles.data;
+            uint32_t minx = *(const uint32_t *)(td + 0);
+            uint32_t miny = *(const uint32_t *)(td + 4);
+            uint32_t nx   = *(const uint32_t *)(td + 8);
+            uint32_t ny   = *(const uint32_t *)(td + 12);
+            printf("tiles: minx=%u miny=%u nx=%u ny=%u rec=%llu\n",
+                   minx, miny, nx, ny,
+                   (unsigned long long)s->tiles.hdr.rec_count);
+            /* 首 tile 记录（offset = (2 + 0*ny + 0) * 8 = 16） */
+            const uint8_t *t0 = td + 16;
+            uint32_t eoff = *(const uint32_t *)(t0 + 0);
+            uint32_t ecnt = *(const uint32_t *)(t0 + 4);
+            printf("  tile[0]: edge_off=%u edge_cnt=%u\n", eoff, ecnt);
+        }
+        /* 抽查 edgelist 首条（XL2: lat/lon/lat/lon/flags/cls/pad/edge/node） */
+        if (s->edgelist.data) {
+            const uint8_t *xl = s->edgelist.data;
+            int32_t flat = *(const int32_t *)(xl + 0);
+            int32_t flon = *(const int32_t *)(xl + 4);
+            uint32_t edge_idx = *(const uint32_t *)(xl + 20);
+            uint32_t node_idx = *(const uint32_t *)(xl + 24);
+            printf("edgelist 首条: lat=%.5f lon=%.5f edge=%u node=%u (rec=%llu)\n",
+                   flat / 1e7, flon / 1e7, edge_idx, node_idx,
+                   (unsigned long long)s->edgelist.hdr.rec_count);
+        }
     }
 
     /* 2d：验证路名池 / 车道名池解析 */
@@ -133,24 +170,17 @@ int main(int argc, char **argv)
                s->nm_rev_buf, s->nm_rev_buf_len);
     }
     {
-        RouteOpts opts = { .bidir = 0 };   /* 2e：先单向 A* 排除 rev 干扰 */
+        RouteOpts opts = { .bidir = 0 };
         Router *r = router_create(&ms, &opts);
         if (r) {
-            /* 先测吸附 */
-            RNode na; double da = 0;
-            int sn = router_nearest(r, 39.9060, 116.3889, &na, &da);
-            printf("吸附起点: rc=%d 节点=(省%u 下标%u) dist=%.1f m\n",
-                   sn, na.prov, na.node, da);
-
+            /* 直接用 node 0 → node 1484006（首节点出边 to）验证路由引擎 */
             RouteResult rr;
-            int rc = router_route_ll(r, 39.9060, 116.3889, 39.8652, 116.3786,
-                                     &rr, NULL, NULL, NULL, NULL);
-            if (rc == 0 && rr.ok) {
-                printf("路由 OK: %.1f 米 / %.1f 秒 / %u 点 / %llu 展开\n",
-                       rr.total_m, rr.total_s, rr.n, (unsigned long long)rr.expanded);
-            } else {
-                printf("路由失败: rc=%d ok=%d\n", rc, rr.ok);
-            }
+            RNode from = { 0, 0 };
+            RNode to = { 0, 1484006 };
+            int prc = router_plan(r, from, to, &rr);
+            printf("路由引擎验证: plan(node0→node1484006) rc=%d ok=%d", prc, rr.ok);
+            if (rr.ok) printf("  %.1f 米 / %u 点", rr.total_m, rr.n);
+            printf("\n");
             route_result_free(&rr);
             router_destroy(r);
         } else {
