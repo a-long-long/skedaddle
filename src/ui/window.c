@@ -7,6 +7,7 @@
 
 #include "ui/voice_wire.h"
 #include "render/paint.h"
+#include "render/reference_map.h"
 #include "render/navdraw.h"
 #include "ui/chrome.h"
 #include "render/trackdraw.h"
@@ -1584,6 +1585,19 @@ static void paint_frame(Raster *rs, App *a, PaintStats *st)
     }
     DedupSet *dd = NULL;
     if (hits > 1) { dedup_begin(&a->dd); dd = &a->dd; }
+
+    /* ★ 参照底图（basemap 回退）：视口内**一个已加载省都没盖住**时（hits==0），
+     *   用户正悬在某个完全没下载的大范围区域上空（如湖北）。此时画面只有纯背景色，
+     *   用户不知道自己在哪。回退画一张"省会点 + 省名"的弱参照底图（render/
+     *   reference_map.c），让他一眼看出"我在湖北、旁边是河南陕西"。
+     *
+     *   为什么不按 cov_state 门控：cov_state 是"当前焦点附近有没有路"，而这里
+     *   要的是"整个视口有没有任何路网数据可画"——后者才是真·无图区。hits==0
+     *   就是这个判据（它统计的正是会进入下面省循环画数据的省数）。
+     *
+     *   画在背景之后、省数据之前：它是"底"，有真实路网时 hits>0 就不画。 */
+    if (hits == 0)
+        paint_reference_map(rs, &a->view, a->font);
 
     /* 分阶段遍历所有省：面 → 路 → 线 → 标注。如果按省整段画完，
        省 A 的铁路会压在省 B 的路上面，层级就乱了。 */

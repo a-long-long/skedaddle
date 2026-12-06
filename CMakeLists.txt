@@ -196,6 +196,7 @@ set(RENDER_SRCS
     src/render/navdraw.c
     src/render/font.c
     src/render/labels.c
+    src/render/reference_map.c
     src/render/trackdraw.c)
 set(UI_SRCS
     src/ui/window.c
