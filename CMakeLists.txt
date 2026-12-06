@@ -49,6 +49,7 @@ pkg_check_modules(SDL2 QUIET sdl2)
 sk_require_pc(ZLIB       zlib)
 sk_require_pc(SQLITE3    sqlite3)
 sk_require_pc(PROTOC     libprotobuf-c)
+sk_require_pc(ZSTD       libzstd)
 
 # libprotobuf-c.pc 里写的是 prefix=/usr，但头文件只装到了 ~/.local/usr/include，
 # 所以 pkg-config 给的 Cflags 是错的。这里自己找一次真实头文件位置：HINTS 优先、
@@ -310,11 +311,12 @@ add_library(skedaddle_map STATIC ${MAP_SRCS})
 target_include_directories(skedaddle_map PUBLIC
     ${CMAKE_SOURCE_DIR}/src ${GEN_DIR}
     ${ZLIB_INCLUDE_DIRS} ${SQLITE3_INCLUDE_DIRS}
-    ${PROTOC_INCLUDE_DIRS} ${PROTOC_REAL_INCLUDE_DIR})
+    ${PROTOC_INCLUDE_DIRS} ${PROTOC_REAL_INCLUDE_DIR}
+    ${ZSTD_INCLUDE_DIRS})
 target_link_libraries(skedaddle_map PUBLIC
     skedaddle_pbf skedaddle_geo skedaddle_strpool skedaddle_plat skedaddle_mem
     skedaddle_sha256
-    ${SQLITE3_LIBRARIES})
+    ${SQLITE3_LIBRARIES} ${ZSTD_LIBRARIES})
 
 # skedaddle_search：仅叶子库（search→utils）。search.c 真正调用 sqlite3_*，
 # 故把 sqlite3 收进本模块库，保证 search 系列工具（skedaddle_search_cli/skedaddle_places_build）

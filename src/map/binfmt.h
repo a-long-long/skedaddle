@@ -62,6 +62,7 @@
  *   绝不放进加载期：那会强制 mmap 把数 GiB 全部分页读入，破坏按需加载。
  * ------------------------------------------------------------------------- */
 #define NMBIN_FLAG_DIGEST     0x00000001u
+#define NMBIN_FLAG_ZSTD       0x00000002u   /* payload 区已 zstd 压缩 */
 #define NMBIN_DIGEST_SHA256   1u
 #define NMBIN_DIGEST_VER      1u
 
@@ -142,6 +143,7 @@ typedef struct NMBinWriter NMBinWriter;
 
 NMBinWriter *nmbin_create(const char *path, uint32_t kind, uint32_t rec_size,
                           const char *source_hint);
+void nmbin_set_zstd(NMBinWriter *w, int enable);  /* 1=finalize 时 zstd 压缩 payload */
 int  nmbin_add_field(NMBinWriter *w, const char *name, uint16_t offset,
                      uint8_t type, uint8_t width);
 int  nmbin_write_records(NMBinWriter *w, const void *recs, uint64_t n);
@@ -152,10 +154,11 @@ void nmbin_abort(NMBinWriter *w);         /* 出错时丢弃 */
 typedef struct {
     NMBinHeader hdr;
     NMBinField  fields[NMBIN_MAX_FIELDS];
-    uint8_t    *data;                     /* 记录区（mmap 或 malloc） */
-    size_t      data_len;
-    size_t      mapped_len;
-    int         mapped;
+    uint8_t    *data;          /* 记录区（mmap 或 malloc 解压后） */
+    size_t      data_len;      /* 解压后的逻辑长度（= payload_bytes） */
+    size_t      mapped_len;    /* mmap 总长度（含头+字段表） */
+    void       *mmap_base;      /* mmap 基址；data==NULL 时为 NULL */
+    int         mapped;         /* 1=data 直接指向 mmap；0=data 是 malloc（zstd 解压后） */
 } NMBinFile;
 
 int  nmbin_open(const char *path, NMBinFile *out);   /* 0 成功 */

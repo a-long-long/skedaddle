@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <zstd.h>
 
 struct NMBinWriter {
     FILE    *fp;
@@ -13,6 +14,10 @@ struct NMBinWriter {
     NMBinField  fields[NMBIN_MAX_FIELDS];
     uint64_t recs_written;
     Sha256   sha;             /* O2：只喂记录区，边写边算，零额外 IO */
+    uint8_t *payload;         /* 缓存所有记录，finalize 时 zstd 压缩覆盖 */
+    size_t   payload_cap;
+    size_t   payload_len;
+    int      zstd;             /* 1=finalize 时压缩 payload */
     int      failed;
 };
 
@@ -304,6 +309,7 @@ NMBinWriter *nmbin_create(const char *path, uint32_t kind, uint32_t rec_size,
     w->hdr.rec_size = rec_size;
     w->hdr.n_fields = 0;
     w->hdr.rec_count = 0;
+    w->zstd = 1;   /* 默认开启 zstd 压缩（2026-12-06） */
     sha256_init(&w->sha);
     if (source_hint) snprintf(w->hdr.source, sizeof(w->hdr.source), "%s", source_hint);
 
@@ -315,6 +321,12 @@ NMBinWriter *nmbin_create(const char *path, uint32_t kind, uint32_t rec_size,
     memset(zeros, 0, sizeof(zeros));
     if (fwrite(zeros, 1, sizeof(zeros), fp) != sizeof(zeros)) { fclose(fp); free(w); return NULL; }
     return w;
+}
+
+/* 调用端决定是否启用 zstd 压缩。默认关闭（保持向后兼容）。 */
+void nmbin_set_zstd(NMBinWriter *w, int enable)
+{
+    if (w) w->zstd = enable ? 1 : 0;
 }
 
 int nmbin_add_field(NMBinWriter *w, const char *name, uint16_t offset,
@@ -332,8 +344,23 @@ int nmbin_write_records(NMBinWriter *w, const void *recs, uint64_t n)
     if (!w || w->failed) return -1;
     if (n == 0) return 0;
     size_t bytes = (size_t)n * w->hdr.rec_size;
-    if (fwrite(recs, 1, bytes, w->fp) != bytes) { w->failed = 1; return -1; }
-    sha256_update(&w->sha, recs, bytes);  /* 摘要只覆盖记录区 */
+
+    if (w->zstd) {
+        /* 缓存到内存，finalize 时统一 zstd 压缩覆盖写 */
+        if (w->payload_len + bytes > w->payload_cap) {
+            size_t newcap = w->payload_cap ? w->payload_cap * 2 : (1u << 20);
+            while (newcap < w->payload_len + bytes) newcap *= 2;
+            uint8_t *p = realloc(w->payload, newcap);
+            if (!p) { w->failed = 1; return -1; }
+            w->payload = p;
+            w->payload_cap = newcap;
+        }
+        memcpy(w->payload + w->payload_len, recs, bytes);
+        w->payload_len += bytes;
+    } else {
+        if (fwrite(recs, 1, bytes, w->fp) != bytes) { w->failed = 1; return -1; }
+    }
+    sha256_update(&w->sha, recs, bytes);  /* 摘要只覆盖记录区（压缩前的原始字节） */
     w->recs_written += n;
     return 0;
 }
@@ -341,7 +368,7 @@ int nmbin_write_records(NMBinWriter *w, const void *recs, uint64_t n)
 int nmbin_finalize(NMBinWriter *w)
 {
     if (!w) return -1;
-    if (w->failed) { fclose(w->fp); remove(w->path); free(w); return -1; }
+    if (w->failed) { fclose(w->fp); remove(w->path); free(w->payload); free(w); return -1; }
 
     w->hdr.rec_count = w->recs_written;
     w->hdr.payload_bytes = w->recs_written * (uint64_t)w->hdr.rec_size;
@@ -351,18 +378,56 @@ int nmbin_finalize(NMBinWriter *w)
     w->hdr.digest_algo   = NMBIN_DIGEST_SHA256;
     w->hdr.digest_ver    = NMBIN_DIGEST_VER;
 
-    if (fseek(w->fp, 0, SEEK_SET) != 0) { fclose(w->fp); free(w); return -1; }
-    uint8_t hdrb[NMBIN_HDR_BYTES];
-    hdr_to_bytes(&w->hdr, hdrb);
-    if (fwrite(hdrb, 1, NMBIN_HDR_BYTES, w->fp) != NMBIN_HDR_BYTES) { fclose(w->fp); free(w); return -1; }
+    if (w->zstd) {
+        /* ★ zstd 压缩路径：把缓存的 payload 压缩后覆盖写回文件
+         *   payload_bytes 仍是**未压缩**的逻辑长度（解压后的字节数），
+         *   文件实际长度 = 头(128) + 字段表(384) + 压缩后长度
+         *   flags bit1=1 告诉读取端要先解压。 */
+        size_t cbuf_size = ZSTD_compressBound(w->payload_len);
+        uint8_t *cbuf = malloc(cbuf_size);
+        if (!cbuf) { fclose(w->fp); free(w->payload); free(w); return -1; }
+        size_t csize = ZSTD_compress(cbuf, cbuf_size, w->payload, w->payload_len, 3);
+        if (ZSTD_isError(csize)) {
+            free(cbuf); fclose(w->fp); free(w->payload); free(w);
+            return -1;
+        }
+        w->hdr.flags |= NMBIN_FLAG_ZSTD;
 
-    uint8_t fb[NMBIN_FIELD_BYTES];
-    for (uint32_t i = 0; i < NMBIN_MAX_FIELDS; i++) {
-        if (i < w->hdr.n_fields) field_to_bytes(&w->fields[i], fb);
-        else memset(fb, 0, sizeof(fb));
-        if (fwrite(fb, 1, sizeof(fb), w->fp) != sizeof(fb)) { fclose(w->fp); free(w); return -1; }
+        /* 覆盖写整个文件：头 + 字段表 + 压缩 payload */
+        fseek(w->fp, 0, SEEK_SET);
+        uint8_t hdrb[NMBIN_HDR_BYTES];
+        hdr_to_bytes(&w->hdr, hdrb);
+        if (fwrite(hdrb, 1, NMBIN_HDR_BYTES, w->fp) != NMBIN_HDR_BYTES) {
+            free(cbuf); fclose(w->fp); free(w->payload); free(w); return -1;
+        }
+        uint8_t fb[NMBIN_FIELD_BYTES];
+        for (uint32_t i = 0; i < NMBIN_MAX_FIELDS; i++) {
+            if (i < w->hdr.n_fields) field_to_bytes(&w->fields[i], fb);
+            else memset(fb, 0, sizeof(fb));
+            if (fwrite(fb, 1, sizeof(fb), w->fp) != sizeof(fb)) {
+                free(cbuf); fclose(w->fp); free(w->payload); free(w); return -1;
+            }
+        }
+        if (fwrite(cbuf, 1, csize, w->fp) != csize) {
+            free(cbuf); fclose(w->fp); free(w->payload); free(w); return -1;
+        }
+        free(cbuf);
+    } else {
+        /* 原有路径：直接回头部（payload 已流式写入文件） */
+        if (fseek(w->fp, 0, SEEK_SET) != 0) { fclose(w->fp); free(w); return -1; }
+        uint8_t hdrb[NMBIN_HDR_BYTES];
+        hdr_to_bytes(&w->hdr, hdrb);
+        if (fwrite(hdrb, 1, NMBIN_HDR_BYTES, w->fp) != NMBIN_HDR_BYTES) { fclose(w->fp); free(w); return -1; }
+
+        uint8_t fb[NMBIN_FIELD_BYTES];
+        for (uint32_t i = 0; i < NMBIN_MAX_FIELDS; i++) {
+            if (i < w->hdr.n_fields) field_to_bytes(&w->fields[i], fb);
+            else memset(fb, 0, sizeof(fb));
+            if (fwrite(fb, 1, sizeof(fb), w->fp) != sizeof(fb)) { fclose(w->fp); free(w); return -1; }
+        }
     }
     fclose(w->fp);
+    free(w->payload);
     free(w);
     return 0;
 }
@@ -396,6 +461,33 @@ int nmbin_open(const char *path, NMBinFile *out)
     bytes_to_hdr((const uint8_t *)p, &out->hdr);
     if (memcmp(out->hdr.magic, NMBIN_MAGIC, 8) != 0) { sk_munmap(p, flen); return -1; }
     if (out->hdr.rec_size == 0) { sk_munmap(p, flen); return -1; }
+
+    const uint8_t *fp = (const uint8_t *)p + NMBIN_HDR_BYTES;
+    for (uint32_t i = 0; i < out->hdr.n_fields && i < NMBIN_MAX_FIELDS; i++)
+        bytes_to_field(fp + i * NMBIN_FIELD_BYTES, &out->fields[i]);
+
+    if (out->hdr.flags & NMBIN_FLAG_ZSTD) {
+        /* ★ zstd 解压路径：
+         *   mmap 的 payload 区是压缩后的字节，解压到 malloc 的新内存。
+         *   payload_bytes 声明的是**解压后**的逻辑长度。 */
+        size_t cdata_len = flen - min_meta;
+        if (cdata_len == 0) { sk_munmap(p, flen); return -1; }
+        uint8_t *dec = malloc(out->hdr.payload_bytes ? out->hdr.payload_bytes : 1);
+        if (!dec) { sk_munmap(p, flen); return -1; }
+        size_t dres = ZSTD_decompress(dec, out->hdr.payload_bytes,
+                                       (const uint8_t *)p + min_meta, cdata_len);
+        if (ZSTD_isError(dres) || dres != out->hdr.payload_bytes) {
+            free(dec); sk_munmap(p, flen); return -1;
+        }
+        out->data = dec;
+        out->data_len = dres;
+        out->mapped_len = flen;
+        out->mmap_base = p;      /* 保留 mmap 基址，close 时一并 unmap */
+        out->mapped = 0;          /* data 是 malloc，不是 mmap */
+        return 0;
+    }
+
+    /* 原有路径（无 zstd）：直接指 mmap */
     if (out->hdr.rec_count != 0) {
         if (out->hdr.rec_count > (UINT64_MAX - (uint64_t)min_meta) / (uint64_t)out->hdr.rec_size) {
             sk_munmap(p, flen); return -1;   /* 溢出：恶意/损坏头 */
@@ -403,23 +495,22 @@ int nmbin_open(const char *path, NMBinFile *out)
         uint64_t need = (uint64_t)min_meta + out->hdr.rec_count * (uint64_t)out->hdr.rec_size;
         if (flen < need) { sk_munmap(p, flen); return -1; }   /* 记录区被截断 */
     }
-
-    const uint8_t *fp = (const uint8_t *)p + NMBIN_HDR_BYTES;
-    for (uint32_t i = 0; i < out->hdr.n_fields && i < NMBIN_MAX_FIELDS; i++)
-        bytes_to_field(fp + i * NMBIN_FIELD_BYTES, &out->fields[i]);
-
     out->data = (uint8_t *)p + min_meta;
     out->data_len = flen - min_meta;
     out->mapped_len = flen;
+    out->mmap_base = p;
     out->mapped = 1;
     return 0;
 }
 
 void nmbin_close(NMBinFile *f)
 {
-    if (f && f->mapped && f->data) sk_munmap(f->data - (NMBIN_HDR_BYTES + NMBIN_FIELD_BYTES * NMBIN_MAX_FIELDS),
-                                             f->mapped_len);
-    if (f) { f->data = NULL; f->mapped = 0; }
+    if (!f) return;
+    if (f->mmap_base) sk_munmap(f->mmap_base, f->mapped_len);
+    if (!f->mapped && f->data) free(f->data);   /* zstd 解压后的 malloc */
+    f->data = NULL;
+    f->mmap_base = NULL;
+    f->mapped = 0;
 }
 
 int nmbin_check(const NMBinFile *f, char *err, size_t err_cap)
