@@ -183,6 +183,7 @@ private:
     void showExtSignalDialog();          /* 外部信号连接配置对话框（协议/地址/端口/串口） */
     void applyExtSignal();               /* 每帧把外部定位/卫星接入 App 与模型（信号丢失则回退） */
     void connectExt();                   /* 按 settings 读连接配置并接外部信号源（启动 / 重连用） */
+    void startGpsAutoDetect();           /* 启动异步自动探测串口/蓝牙 GPS，探到就自动接（extsig_on==0 时） */
 
     /* ---- 下载地图（菜单「下载地图…」+ 浏览到区域外自动提示）---- */
     void showDownloadDialog();           /* 打开下载对话框（全球 Geofabrik 列表） */

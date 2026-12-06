@@ -8,6 +8,7 @@
 #include "main_window.h"
 #include "map_canvas.h"
 #include "nmea_source.h"
+#include "gps_auto_detector.h"
 #include "qt_trc.h"
 #include "i18n/i18n.h"
 #include "settings/settings.h"
@@ -255,4 +256,42 @@ void MainWindow::showExtSignalDialog()
     settings_set_int(m_a->cfg, "extsig_baud", baud);
     app_persist_settings(m_a);
     connectExt();
+}
+
+/* 启动时自动探测 GPS 源：见 gps_auto_detector.h 的设计说明。
+ *
+ * 触发条件（调用方已保证）：extsig_on==0（用户从未手动开过外部信号）。
+ * 流程：
+ *   1. 异步串行扫所有串口/蓝牙 SPP，每个口开 1.2s 看有没有有效 NMEA 定位；
+ *   2. 探到（onFound）→ 落盘配置（proto=串口/蓝牙SPP、dev=该口）→ 置 extsig_on=1
+ *      → 正式 connectExt() 接管（探测口本身已关掉，由正式连接重开）；
+ *   3. 探不到（onFinished(false)）→ 静默退出，不弹窗、不报错。
+ *
+ * 探测器用 this 做 parent，结束时 deleteLater 自清理，MainWindow 不持有指针。 */
+void MainWindow::startGpsAutoDetect()
+{
+#ifdef HAVE_QT_SERIALPORT
+    auto *det = new GpsAutoDetector(this);
+    det->onFound = [this](const QString &device, bool isBt) {
+        /* 落盘探测结果并正式接管 */
+        settings_set_int(m_a->cfg, "extsig_proto", isBt ? 3 : 2);   /* 2 串口 / 3 蓝牙SPP */
+        settings_set_str(m_a->cfg, "extsig_dev", device.toUtf8().constData());
+        settings_set_int(m_a->cfg, "extsig_baud", isBt ? 9600 : 4800);
+        settings_set_int(m_a->cfg, "extsig_on", 1);
+        m_a->ext_on = 1;
+        if (m_extBtn) {
+            QSignalBlocker blk(m_extBtn);
+            m_extBtn->setChecked(true);
+        }
+        app_persist_settings(m_a);
+        connectExt();
+    };
+    det->onFinished = [det](bool ok) {
+        (void)ok;
+        det->deleteLater();          /* 无论探没探到，探测器自清理 */
+    };
+    det->start();
+#else
+    /* 本构建没启用 Qt SerialPort：没有本地串口可探，直接静默退出 */
+#endif
 }

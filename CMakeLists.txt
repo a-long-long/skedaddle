@@ -598,7 +598,8 @@ if(QT)
         src/ui_qt/satellite_model.cpp
         src/ui_qt/satellite_source.cpp
         src/ui_qt/nmea_parser.cpp
-        src/ui_qt/nmea_source.cpp)
+        src/ui_qt/nmea_source.cpp
+        src/ui_qt/gps_auto_detector.cpp)
     # 门禁版（控制台子系统）：regress/自检要解析 stdout，终端必须保留 ——
     # 任何 Windows 双击弹终端的问题都不许靠改这个目标解决。
     add_executable(skedaddle ${SK_QT_SOURCES})

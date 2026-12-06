@@ -173,7 +173,15 @@ void MainWindow::start()
 #endif
     /* 若设置里启用了外部 NMEA 信号接入，按已存配置（协议/地址/端口/串口）
      * 自动连上；无可用配置则留待用户点按钮时弹配置框。 */
-    if (m_a->ext_on) connectExt();
+    if (m_a->ext_on) {
+        connectExt();
+    } else {
+        /* ★ 自动探测：用户从未手动开过外部信号（extsig_on==0）时，启动后台
+         *   异步扫一遍串口/蓝牙 SPP 看有没有现成 GPS。探到就自动接并落盘配置；
+         *   探不到静默退出（不弹窗、不报错）。已手动配过的不打扰。
+         *   为什么放这里：start() 在事件循环起来后才调，探测全程异步不阻塞 UI。 */
+        startGpsAutoDetect();
+    }
     /* 启动后探测系统区域/语言：在事件循环起来后再弹窗（不阻塞 start 返回）。
      * --ui-test / --shot 不调用 start，故无头模式不会弹窗卡住。 */
     QTimer::singleShot(0, this, [this]() { checkSystemLanguage(); });
