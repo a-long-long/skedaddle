@@ -55,6 +55,7 @@ android/local.properties
 
 # ===== 编辑器 / 系统 =====
 .vscode/
+.trae/
 *.swp
 *~
 .DS_Store
