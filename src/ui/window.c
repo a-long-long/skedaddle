@@ -1522,7 +1522,8 @@ static void paint_frame(Raster *rs, App *a, PaintStats *st)
        一帧一次、画任何东西之前、全部字段清。路名收集同理：多省循环时
        各省依次追加，reset 必须只在这一处做。 */
     memset(st, 0, sizeof(*st));
-    road_labels_reset();
+    PaintCtx pctx;
+    paint_ctx_init(&pctx);
     paint_roadpix_begin();
 
     /* 分阶段计时：帧时间的瓶颈只能这样定位（本机 perf 装不全）。
@@ -1617,7 +1618,7 @@ static void paint_frame(Raster *rs, App *a, PaintStats *st)
                     s->has_tiles ? &s->tiles : NULL,
                     s->has_tiles ? &s->edgelist : NULL,
                     s->np.ready ? &s->np : NULL, dd,
-                    a->max_class, st, peer, n_peer);
+                    a->max_class, st, peer, n_peer, &pctx);
     }
     TICK(ms_roads);
     for (int i = 0; i < a->ms.n; i++) {
@@ -1628,7 +1629,7 @@ static void paint_frame(Raster *rs, App *a, PaintStats *st)
         if (s->has_features)
             paint_lines(rs, &a->view, &s->nodes, &s->lines, &s->polyrefs,
                        s->np.ready ? &s->np : NULL,
-                       &s->line_bbox, st);
+                       &s->line_bbox, st, &pctx);
     }
     /* 等高线：独立于线/面要素，叠加在路网之上、地名之下。受 show_contours 门控。 */
     if (a->show_contours) {
@@ -1647,7 +1648,7 @@ static void paint_frame(Raster *rs, App *a, PaintStats *st)
         /* 地名库是全局一份（places.db 跨省通用），只需查一次 */
         paint_place_labels(rs, &a->view, &a->places, a->font, a->font_size, st,
                            a->show_poi, a->show_labels);
-        paint_road_labels(rs, &a->view, a->font, st);
+        paint_road_labels(rs, &a->view, a->font, st, &pctx);
     }
     TICK(ms_labels);
 #undef TICK

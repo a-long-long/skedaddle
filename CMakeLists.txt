@@ -577,6 +577,21 @@ if(QT)
 # （见 scripts/regress.sh 的 shot()/app_route/gpx_render/ovl_shot）。
         src/ui_qt/qt_icons.cpp
         src/ui_qt/main_window.cpp
+# 搜索浮层（buildSearchOverlay/showSearch/hideSearch/doSearch/commitHit/closeSearch）
+# 与轨迹面板（toggleTrackPanel/refreshTrackPanel/importGpx/exportGpx/...）
+# 与菜单系统（buildMenus/clearMenus/rebuildGridCtx/坐标系/网格类型）
+# 与右栏按钮（buildRightCol：放大/缩小/定位/昼夜/坐标网/轨迹/途经点/卫星/外部信号/主菜单）
+# 与外部信号接入（toggleExtSignal/connectExt/applyExtSignal/showExtSignalDialog）
+# 与浮层透明度（trackPanelStyle/applyOverlayAlpha/showOverlayAlphaDialog）
+# 与途经点面板（toggleViaPanel/refreshViaPanel/viaPanelPos/Size/Visible）
+# 从 main_window.cpp 拆出（2026-12-06）：仍在 MainWindow 类里，只是实现分文件。
+        src/ui_qt/main_window_search.cpp
+        src/ui_qt/main_window_track.cpp
+        src/ui_qt/main_window_menus.cpp
+        src/ui_qt/main_window_rightcol.cpp
+        src/ui_qt/main_window_ext_signal.cpp
+        src/ui_qt/main_window_overlay.cpp
+        src/ui_qt/main_window_via.cpp
         src/ui_qt/download_dialog.cpp
         src/ui_qt/skyplot_draw.cpp
         src/ui_qt/satellite_model.cpp

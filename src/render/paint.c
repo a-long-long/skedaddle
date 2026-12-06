@@ -30,24 +30,48 @@
 /* 路名收集（paint_roads 顺带记录，labels.c 消费）                       */
 /* ------------------------------------------------------------------ */
 
-/* 4096 会被路名单独打满（z12 起路名收集无门槛，实测北京 z12 就 >4096），
- * 线名（水系/铁路/步行道）在 paint_lines 里后收集、必然被挤光 ⇒ 一条都画不出。
- * 16384：候选多只增加 paint_road_labels 的 O(n) 遍历（微秒级），最终能画多少
- * 仍由避让格决定；24B/条 × 16k = 384 KB 静态缓冲，可接受。 */
-#define ROAD_LABEL_CAP 16384
-static RoadLabel g_rl[ROAD_LABEL_CAP];
-static int       g_rl_n;
+/* ---------------------------------------------------------------------------
+ * PaintCtx：路名收集上下文（2026-12-06 重构）
+ *
+ * 原来 g_rl[16384] + g_rl_n 是文件级静态变量，意味着渲染不是可重入的。
+ * 现在每个 PaintCtx 持有自己的路名收集缓冲。
+ *
+ * 兼容层：g_default_ctx 是进程内全局默认 ctx，旧 API（road_labels_reset/add/get）
+ * 转发到它。新代码应直接使用 PaintCtx。
+ * ------------------------------------------------------------------------- */
+static PaintCtx g_default_ctx;
 
-void road_labels_reset(void)          { g_rl_n = 0; }
-void road_labels_get(const RoadLabel **out, int *n) { *out = g_rl; *n = g_rl_n; }
+void paint_ctx_init(PaintCtx *ctx)
+{
+    if (ctx) ctx->n = 0;
+}
+
+void road_labels_add_ctx(PaintCtx *ctx, const NamePool *np,
+                         uint32_t name_id, int x, int y)
+{
+    if (!ctx) ctx = &g_default_ctx;
+    if (ctx->n >= ROAD_LABEL_CAP) return;
+    ctx->labels[ctx->n].np = np;
+    ctx->labels[ctx->n].name_id = name_id;
+    ctx->labels[ctx->n].x = x;
+    ctx->labels[ctx->n].y = y;
+    ctx->n++;
+}
+
+void road_labels_get_ctx(const PaintCtx *ctx,
+                        const RoadLabel **out, int *n)
+{
+    if (!ctx) ctx = &g_default_ctx;
+    *out = ctx->labels;
+    *n = ctx->n;
+}
+
+/* 兼容层：旧 API 转发到 g_default_ctx。 */
+void road_labels_reset(void)          { g_default_ctx.n = 0; }
+void road_labels_get(const RoadLabel **out, int *n) { *out = g_default_ctx.labels; *n = g_default_ctx.n; }
 void road_labels_add(const NamePool *np, uint32_t name_id, int x, int y)
 {
-    if (g_rl_n >= ROAD_LABEL_CAP) return;
-    g_rl[g_rl_n].np = np;
-    g_rl[g_rl_n].name_id = name_id;
-    g_rl[g_rl_n].x = x;
-    g_rl[g_rl_n].y = y;
-    g_rl_n++;
+    road_labels_add_ctx(&g_default_ctx, np, name_id, x, y);
 }
 
 /* 路的"退化成单像素"去重：每帧开头复位一次。
@@ -324,14 +348,16 @@ static int seqlabel_cmp(const void *a, const void *b)
 
 /* 画一条路（edgelist v2 记录）。串行与分带并行共用同一份代码。
  *   count=0：不记审计计数（跨带边被多条带各画一次，只能记一次）。
- *   sink!=NULL：并行模式，路名锚点攒进本线程缓冲（见 SeqLabel 的说明）。 */
+ *   sink!=NULL：并行模式，路名锚点攒进本线程缓冲（见 SeqLabel 的说明）。
+ *   ctx：渲染上下文（串行模式下用于路名收集）。 */
 static void road_emit(Raster *rs, const MvProj *P,
                       const NMBinFile *edges, const NamePool *np,
                       DedupSet *dd, double zoom, int W, int H, int margin,
                       uint64_t ne, const uint32_t *ccls, int eff_max,
                       const uint8_t *xl, uint32_t seq,
                       int count, RoadSink *sink, PaintStats *st,
-                      int bid, int nb, int cy0, int cyh)
+                      int bid, int nb, int cy0, int cyh,
+                      PaintCtx *ctx)
 {
     static __thread PaintStats s_dummy;
     PaintStats *dst = count ? st : &s_dummy;
@@ -417,7 +443,7 @@ static void road_emit(Raster *rs, const MvProj *P,
                     if (tgt == bid)
                         sink_push(sink, np, nid, ax, ay, seq);
                 } else {
-                    road_labels_add(np, nid, ax, ay);
+                    road_labels_add_ctx(ctx, np, nid, ax, ay);
                 }
             }
         }
@@ -430,7 +456,8 @@ static void paint_roads_tiled(Raster *rs, const MapView *v,
                               const NMBinFile *tiles, const NMBinFile *edgelist,
                               const NamePool *np, DedupSet *dd,
                               int max_class, PaintStats *st,
-                              const NMBinFile *const *peer, int n_peer)
+                              const NMBinFile *const *peer, int n_peer,
+                              PaintCtx *ctx)
 {
     TileRange tr;
     if (!tile_range(tiles, v, &tr)) return;
@@ -482,7 +509,7 @@ static void paint_roads_tiled(Raster *rs, const MapView *v,
                                     (size_t)off * SK_XL2_BYTES;
                 for (uint32_t k = 0; k < cnt; k++, xl += SK_XL2_BYTES) {
                     road_emit(rs, P, edges, np, ddt, zoom, W, H, margin, ne,
-                              ccls, eff_max, xl, 0, 1, NULL, st, 0, 0, 0, 0);
+                              ccls, eff_max, xl, 0, 1, NULL, st, 0, 0, 0, 0, ctx);
                 }
             }
         }
@@ -545,7 +572,7 @@ static void paint_roads_tiled(Raster *rs, const MapView *v,
                 uint32_t nid = sk_get_u32(er + EF_NAME_ID);
                 if (nid && cls <= road_name_cls_max(zoom) && zoom >= 12.0 &&
                     x0 >= 0 && x0 < W && y0 >= 0 && y0 < H)
-                    road_labels_add(np, nid, (x0 + x1) / 2, (y0 + y1) / 2);
+                    road_labels_add_ctx(ctx, np, nid, (x0 + x1) / 2, (y0 + y1) / 2);
             }
         }
     }
@@ -612,7 +639,8 @@ static void roads_task(void *arg, int tid)
         const uint8_t *xl = j->edgelist->data + (size_t)it->idx * SK_XL2_BYTES;
         road_emit(rs, &j->P, j->edges, j->np, NULL, j->zoom, j->W, j->H,
                   j->margin, j->ne, j->ccls, j->eff_max, xl, it->seq,
-                  it->main_b, &j->sinks[tid], st, tid, j->nb, j->cy0, j->cyh);
+                  it->main_b, &j->sinks[tid], st, tid, j->nb, j->cy0, j->cyh,
+                  NULL /* 并行模式：路名走 sink，不用 ctx */);
     }
 }
 
@@ -622,7 +650,8 @@ static int paint_roads_banded(Raster *rs, const MapView *v,
                               const NMBinFile *edges,
                               const NMBinFile *tiles, const NMBinFile *edgelist,
                               const NamePool *np, int max_class,
-                              PaintStats *st, int nband)
+                              PaintStats *st, int nband,
+                              PaintCtx *ctx)
 {
     if (!edgelist || edgelist->hdr.rec_size != SK_XL2_BYTES) return -1;
 
@@ -741,7 +770,7 @@ static int paint_roads_banded(Raster *rs, const MapView *v,
             }
             qsort(all, (size_t)total, sizeof(SeqLabel), seqlabel_cmp);
             for (int i = 0; i < total; i++)
-                road_labels_add(all[i].np, all[i].name_id, all[i].x, all[i].y);
+                road_labels_add_ctx(ctx, all[i].np, all[i].name_id, all[i].x, all[i].y);
             free(all);
         }
     }
@@ -759,7 +788,8 @@ void paint_roads(Raster *rs, const MapView *v,
                  const NMBinFile *tiles, const NMBinFile *edgelist,
                  const NamePool *np, DedupSet *dd,
                  int max_class, PaintStats *st,
-                 const NMBinFile *const *peer_tiles, int n_peer)
+                 const NMBinFile *const *peer_tiles, int n_peer,
+                 PaintCtx *ctx)
 {
     /* ★ 不要在这里 memset 和 reset：多省时 paint_roads 每省调用一次，
        一清就把前一个省的统计/标签收集抹掉。统一由 paint_frame 开头做。 */
@@ -776,11 +806,11 @@ void paint_roads(Raster *rs, const MapView *v,
         int nband = band_pick_count();
         if (nband > 1 && dd == NULL && ne >= SK_BAND_MIN_ROADS) {
             if (paint_roads_banded(rs, v, edges, tiles, edgelist, np,
-                                   max_class, st, nband) == 0)
+                                   max_class, st, nband, ctx) == 0)
                 return;
         }
         paint_roads_tiled(rs, v, nodes, edges, tiles, edgelist, np, dd,
-                          max_class, st, peer_tiles, n_peer);
+                          max_class, st, peer_tiles, n_peer, ctx);
         return;
     }
 
@@ -861,7 +891,7 @@ void paint_roads(Raster *rs, const MapView *v,
             uint32_t nid = sk_get_u32(er + EF_NAME_ID);
             if (nid && cls <= road_name_cls_max(v->zoom) && v->zoom >= 12.0 &&
                 x0 >= 0 && x0 < W && y0 >= 0 && y0 < H)
-                road_labels_add(np, nid, (x0 + x1) / 2, (y0 + y1) / 2);
+                road_labels_add_ctx(ctx, np, nid, (x0 + x1) / 2, (y0 + y1) / 2);
         }
     }
 }
@@ -1386,6 +1416,7 @@ typedef struct {
     const NMBinFile *polyrefs;
     uint64_t         nn, np;
     const NamePool  *namep;                /* 本省名称池：线名收集用（可 NULL） */
+    PaintCtx        *ctx;                  /* 渲染上下文：线名收集进此 ctx */
     int32_t          vla0, vla1, vlo0, vlo1;
     double           la0, la1, lo0, lo1;   /* 视口（外扩 0.02°） */
 } LineCtx;
@@ -1451,12 +1482,12 @@ static void line_emit(Raster *rs, const LineCtx *c, uint64_t i,
 
     /* 线名收集（2026-11-27「信息全显示」）：LF_NAME_ID 此前从不消费。
      * 与线 LOD 同门槛：水系/铁路 z12 起、步行道 z14 起；锚点交给
-     * road_labels_add，由 paint_road_labels 统一去重避让绘制。 */
+     * road_labels_add_ctx，由 paint_road_labels 统一去重避让绘制。 */
     if (c->namep) {
         uint32_t nid = sk_get_u32(lr + LF_NAME_ID);
         int gate = (cls == RC_PATH) ? (zoom >= 14.0) : (zoom >= 12.0);
         if (nid && gate && n > 0)
-            road_labels_add(c->namep, nid, px[n / 2], py[n / 2]);
+            road_labels_add_ctx(c->ctx, c->namep, nid, px[n / 2], py[n / 2]);
     }
     return;
 }
@@ -1534,7 +1565,8 @@ int paint_lines(Raster *rs, const MapView *v,
                 const NMBinFile *nodes, const NMBinFile *lines,
                 const NMBinFile *polyrefs,
                 const NamePool *namep,
-                int32_t **bbox_cache, PaintStats *st)
+                int32_t **bbox_cache, PaintStats *st,
+                PaintCtx *ctx)
 {
     uint64_t nl = lines->hdr.rec_count;
     uint64_t np = polyrefs->hdr.rec_count;
@@ -1582,28 +1614,29 @@ int paint_lines(Raster *rs, const MapView *v,
     int32_t vlo0 = (int32_t)(lo0 * 1e7), vlo1 = (int32_t)(lo1 * 1e7);
     double zoom = v->zoom;
 
-    LineCtx ctx;
-    ctx.P = &P;
-    ctx.nodes = nodes;
-    ctx.lines = lines;
-    ctx.polyrefs = polyrefs;
-    ctx.nn = nn;
-    ctx.np = np;
-    ctx.namep = namep;
-    ctx.vla0 = vla0; ctx.vla1 = vla1;
-    ctx.vlo0 = vlo0; ctx.vlo1 = vlo1;
-    ctx.la0 = la0;  ctx.la1 = la1;
-    ctx.lo0 = lo0;  ctx.lo1 = lo1;
+    LineCtx lc;
+    lc.P = &P;
+    lc.nodes = nodes;
+    lc.lines = lines;
+    lc.polyrefs = polyrefs;
+    lc.nn = nn;
+    lc.np = np;
+    lc.namep = namep;
+    lc.ctx = ctx;
+    lc.vla0 = vla0; lc.vla1 = vla1;
+    lc.vlo0 = vlo0; lc.vlo1 = vlo1;
+    lc.la0 = la0;  lc.la1 = la1;
+    lc.lo0 = lo0;  lc.lo1 = lo1;
 
     int nband = band_pick_count();
     if (nband > 1 && nl >= SK_BAND_MIN_LINES && bb) {
-        if (paint_lines_banded(rs, &ctx, bb, nl, zoom, nband, st) == 0)
+        if (paint_lines_banded(rs, &lc, bb, nl, zoom, nband, st) == 0)
             return 0;
     }
 
     /* 同上：不清零，多省循环时跨省累加。 */
     for (uint64_t i = 0; i < nl; i++)
-        line_emit(rs, &ctx, i, bb ? bb + (size_t)i * 4 : NULL, zoom, 1, st);
+        line_emit(rs, &lc, i, bb ? bb + (size_t)i * 4 : NULL, zoom, 1, st);
     return 0;
 }
 

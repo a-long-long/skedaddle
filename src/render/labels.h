@@ -102,6 +102,6 @@ int  label_nearest_admin(LabelCache *lc, double lat, double lon,
  * ★ NamePool 与 name_pool_open/close 已搬到 map/namepool.h（PLAN.md §53 R1）——
  * 它们是纯地图数据概念，放在 render 会让 map 反向依赖 render。 */
 void paint_road_labels(Raster *rs, const MapView *v, Font *font,
-                       PaintStats *st);
+                       PaintStats *st, PaintCtx *ctx);
 
 #endif

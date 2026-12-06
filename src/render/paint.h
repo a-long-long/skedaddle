@@ -133,6 +133,49 @@ int  dedup_seen(DedupSet *d, uint64_t hi, uint64_t lo);
  * name_id 只在本省 names.bin 内有意义，多省时必须各自带池。
  * reset 由调用方在每帧开头做一次（多省循环时各省依次追加，不能各省 reset）。 */
 typedef struct { const NamePool *np; uint32_t name_id; int x, y; } RoadLabel;
+
+/* 路名收集缓冲容量。4096 会被路名单独打满（z12 起路名收集无门槛，实测北京
+ * z12 就 >4096），线名（水系/铁路/步行道）在 paint_lines 里后收集、必然被挤光
+ * ⇒ 一条都画不出。16384：候选多只增加 paint_road_labels 的 O(n) 遍历（微秒级），
+ * 最终能画多少仍由避让格决定；24B/条 × 16k = 384 KB 静态缓冲，可接受。 */
+#define ROAD_LABEL_CAP 16384
+
+/* ---------------------------------------------------------------------------
+ * PaintCtx：渲染上下文（2026-12-06 重构）
+ *
+ * 把原来的模块级全局 `g_rl[ROAD_LABEL_CAP]` + `g_rl_n` 收进此结构体。
+ * 原来这是 paint.c 的文件级静态变量，意味着：
+ *   1. 渲染不是可重入的——无法在多线程中同时渲染两个视口；
+ *   2. 将来做多视口/多窗口时，两个上下文会互相污染路名收集。
+ *
+ * 现在每个 PaintCtx 持有自己的路名收集缓冲，多实例互不干扰。
+ *
+ * 用法：
+ *   PaintCtx ctx;
+ *   paint_ctx_init(&ctx);              // 每帧开头调用一次（多省循环时只调一次）
+ *   ... paint_roads(..., &ctx);        // 路名收集进 ctx
+ *   ... paint_road_labels(..., &ctx);  // 从 ctx 读取并绘制
+ *
+ * ★ 保留旧 API（road_labels_reset/add/get）作为兼容层，内部转发到全局默认 ctx。
+ *   新代码应直接使用 PaintCtx。旧调用方（window.c 的 paint_frame）逐步迁移。
+ * ------------------------------------------------------------------------- */
+typedef struct {
+    RoadLabel labels[ROAD_LABEL_CAP];
+    int       n;
+} PaintCtx;
+
+/* 初始化（清零路名收集）。每帧开头调用一次。 */
+void paint_ctx_init(PaintCtx *ctx);
+
+/* 路名收集（带上下文版本）。 */
+void road_labels_add_ctx(PaintCtx *ctx, const NamePool *np,
+                         uint32_t name_id, int x, int y);
+/* 读取路名收集结果（带上下文版本）。 */
+void road_labels_get_ctx(const PaintCtx *ctx,
+                        const RoadLabel **out, int *n);
+
+/* 兼容层：旧 API 转发到进程内全局默认 ctx。
+ * 新代码不要用，应直接使用 PaintCtx。 */
 void road_labels_reset(void);
 void road_labels_add(const NamePool *np, uint32_t name_id, int x, int y);
 void road_labels_get(const RoadLabel **out, int *n);
@@ -154,12 +197,15 @@ void paint_background(Raster *rs, int w, int h);
  * skedaddle_clip_equiv 两个门禁对照体里合法出现）。
  * rs 为 NULL 时这几个函数什么都不画（调用方必须先 raster_bind_mem 成功）。 */
 void paint_roadpix_begin(void);
+
+/* ctx：渲染上下文，路名收集缓冲。传 NULL 则退回旧的全局默认 ctx。 */
 void paint_roads(Raster *rs, const MapView *v,
                  const NMBinFile *nodes, const NMBinFile *edges,
                  const NMBinFile *tiles, const NMBinFile *edgelist,
                  const NamePool *np, DedupSet *dd,
                  int max_class, PaintStats *st,
-                 const NMBinFile *const *peer_tiles, int n_peer);
+                 const NMBinFile *const *peer_tiles, int n_peer,
+                 PaintCtx *ctx);
 
 /* 面要素（建筑/水面/绿地）。bbox_cache 是调用方持有的每面 bbox 缓存
  * （na*4 个 i32，e7 度），首次传 NULL 会就地分配并填充。
@@ -175,12 +221,14 @@ int  paint_areas(Raster *rs, const MapView *v,
  * ★ 这个缓存不是"锦上添花"：线要素没有 tile 索引，每帧要扫全部 10 万条线；
  *   没有 bbox 预筛就得把每条线的**全部顶点**（上限 4096）都投影一遍才能判断
  *   它可不可见——实测 z14 一帧 248 ms 里的绝大部分就是这些白投影
- *   （占了整帧 331 ms 的 75%）。 */
+ *   （占了整帧 331 ms 的 75%）。
+ * ctx：渲染上下文，线名收集缓冲。传 NULL 则退回旧的全局默认 ctx。 */
 int  paint_lines(Raster *rs, const MapView *v,
                  const NMBinFile *nodes, const NMBinFile *lines,
                  const NMBinFile *polyrefs,
                  const NamePool *namep,   /* 本省名称池，线名收集用，可 NULL */
-                 int32_t **bbox_cache, PaintStats *st);
+                 int32_t **bbox_cache, PaintStats *st,
+                 PaintCtx *ctx);
 
 /* 等高线（SRTM 生成，contours/polyrefs/pts 三件套）。bbox_cache 与线要素同机制
  * （nc*4 个 i32，e7 度），首次传 NULL 就地分配填充。LOD：zoom>=9 才画，

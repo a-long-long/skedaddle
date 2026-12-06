@@ -851,7 +851,7 @@ oom:
 /* ------------------------------------------------------------------ */
 
 void paint_road_labels(Raster *rs, const MapView *v, Font *font,
-                       PaintStats *st)
+                       PaintStats *st, PaintCtx *ctx)
 {
     /* z12（比例尺 2 公里）起画路名：与 paint_roads 里三处收集门槛一致。
      * 旧门槛 15.0→14.0 仍让 1/2 公里档一条路名都没有；中低 zoom 的
@@ -859,7 +859,7 @@ void paint_road_labels(Raster *rs, const MapView *v, Font *font,
     if (!font || v->zoom < 12.0) return;
 
     const RoadLabel *lbl; int n;
-    road_labels_get(&lbl, &n);
+    road_labels_get_ctx(ctx, &lbl, &n);
 
     memset(g_grid, 0, sizeof(g_grid));
     grid_for_font(font, v->w, v->h);
