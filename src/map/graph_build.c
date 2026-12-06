@@ -1582,9 +1582,9 @@ int graph_build(const char *pbf_path, const char *out_dir, GraphBuildStats *st)
     if (resolve_restrictions(&g) != 0) { rc = -1; goto done; }
 
     /* ★ Morton 重排：节点按空间 Z-order 排序。
-     *   实测澳门数据：Morton 排序后 nodes.bin 反而大 10%（原有 way 顺序
-     *   已经保证了局部相似性，Morton 打散后 zstd 压缩率反而下降）。
-     *   默认关闭，保留函数备用。 */
+     *   实测（澳门 17.8万节点 / 蒙古 944万节点）：Morton 排序后 nodes.bin
+     *   反而大 3-10%（OSM way 顺序本身已保证局部相似性，Morton 打散后
+     *   zstd 压缩率下降）。默认关闭，保留函数备用。 */
     /* g.old2new = morton_reorder_nodes(&g); */
     g.old2new = NULL;
 
