@@ -14,6 +14,9 @@
 #include "i18n/i18n.h"            /* 多语言：i18n_tr / i18n_set_lang / I18nLang */
 #include "nmea_source.h"           /* 外部定位信号源（NMEA over TCP/UDP/串口） */
 #include <QMessageBox>
+#include <QProcess>      /* startDetached 拉起 workbench */
+#include <QFileInfo>      /* 检查 workbench.exe 是否存在 */
+#include <QCoreApplication> /* applicationDirPath */
 #include <QLocale>       /* 探测系统区域/语言（跨平台，无需 Win32 ifdef） */
 #include <QTimer>
 #include <QDateTime>     /* applyExtSignal 用当前时刻判 staleness */
@@ -862,14 +865,19 @@ void MainWindow::retranslateUi()
 
 void MainWindow::showDownloadDialog()
 {
-    /* 下载功能已迁到独立的 skedaddle_workbench.exe（生产工作台）。
-     * skedaddle 本体只负责"加载已生产好的产物"，不再内嵌下载对话框。
-     * 用户点"下载地图"菜单或浏览到无图区时，弹窗提示去打开生产工作台。 */
-    QMessageBox::information(this,
-        QString::fromUtf8("地图加工"),
-        QString::fromUtf8("请打开独立的「地图加工」工具 (skedaddle_workbench.exe)\n"
-                          "在那里下载 pbf、转换 nmbin、生成等高线与地形栅格。\n\n"
-                          "完成后回到 skedaddle 本体即可加载新地图。"));
+    /* 下载功能已迁到独立的 skedaddle_workbench.exe（地图加工）。
+     * 用户点"地图加工…"菜单时，直接拉起 workbench 子进程（detached），
+     * 父子进程分离——关掉 workbench 不影响 skedaddle 本体。 */
+    const QString exe = QCoreApplication::applicationDirPath()
+                        + QStringLiteral("/skedaddle_workbench.exe");
+    if (QFileInfo::exists(exe)) {
+        QProcess::startDetached(exe, QStringList());
+    } else {
+        QMessageBox::information(this,
+            QString::fromUtf8("地图加工"),
+            QString::fromUtf8("未找到 skedaddle_workbench.exe\n"
+                              "预期位置：%1").arg(exe));
+    }
 }
 
 void MainWindow::promptDownloadOutside()
