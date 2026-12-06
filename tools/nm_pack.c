@@ -128,10 +128,11 @@ static const char *section_of(const char *rel)
     /* 显示层 tile */
     if (strncmp(rel, "t_", 2) == 0) return "disp";
 
-    /* 显示层非 tile 数据（areas/lines/polyrefs/names/tiles/chunks/disp.idx/manifest） */
+    /* 显示层非 tile 数据（areas/lines/polyrefs/names/tiles/edgelist/chunks/disp.idx/manifest）
+     * 注意：edgelist.bin 是渲染用（按 tile 排序的边显示层），不是算路用——归 disp 压缩 */
     static const char *disp_files[] = {
         "areas.bin", "lines.bin", "polyrefs.bin", "names.bin",
-        "tiles.bin", "chunks.json", "chunks.json.gz",
+        "tiles.bin", "edgelist.bin", "chunks.json", "chunks.json.gz",
         "disp.idx", "manifest.txt",
     };
     for (size_t i = 0; i < sizeof(disp_files)/sizeof(disp_files[0]); i++) {
