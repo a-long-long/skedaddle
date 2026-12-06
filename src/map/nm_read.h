@@ -26,13 +26,29 @@ typedef struct {
     uint32_t size;         /* 解压后字节数 */
 } NmFile;
 
+/* disp 段 TOC 条目（不预解压，按需 nm_disp_decompress()） */
+typedef struct {
+    char     name[64];
+    uint32_t zstd_offset;  /* 在 .nm 文件 mmap 中的偏移 */
+    uint32_t zstd_size;    /* 压缩后大小 */
+    uint32_t raw_size;     /* 原始大小（解压后） */
+} NmToc;
+
 typedef struct {
     /* header */
     int32_t bbox_w, bbox_e, bbox_s, bbox_n;   /* e7 */
 
-    /* routing 段解压后的文件列表 */
+    /* routing 段解压后的文件列表（全部预解压到内存） */
     NmFile *routing;       /* malloc 数组 */
     int     n_routing;
+
+    /* contour 段解压后的文件列表（全部预解压到内存） */
+    NmFile *contour;
+    int     n_contour;
+
+    /* disp 段 TOC（不预解压，按需解压） */
+    NmToc  *disp_toc;
+    int     n_disp;
 
     /* 内部：mmap 句柄（nm_close 时释放） */
     void   *mmap;
@@ -48,6 +64,15 @@ void nm_close(NmMap *m);
 
 /* 按名查找 routing 段文件（如 "nodes.bin"），找不到返回 NULL */
 const NmFile *nm_routing_find(const NmMap *m, const char *name);
+
+/* 2a-1：disp 段按需解压（不预解压，调用方用完 free(*out_data)）
+ * 按文件名（如 "t_123_456.areas"）找 TOC 条目并解压。
+ * 返回 0 成功，-1 找不到或解压失败。 */
+int  nm_disp_decompress(const NmMap *m, const char *name,
+                          uint8_t **out_data, uint32_t *out_size);
+
+/* 2a-1：按名查找 contour 段文件 */
+const NmFile *nm_contour_find(const NmMap *m, const char *name);
 
 /* 2a：把 NmFile 内存块包装成 NMBinFile（mapped=0, malloc 模式）
  * rec_size: 每条记录字节数（nodes=20, edges=18, osm_ids=8）
