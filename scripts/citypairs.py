@@ -19,6 +19,17 @@ import re
 import subprocess
 import sys
 
+# Windows 用 build_rel/*.exe，Linux 用 build/*。自动探测已存在的那个。
+def _pick_bin():
+    for cand in ("./build_rel/skedaddle_route_cli.exe",
+                 "./build/skedaddle_route_cli",
+                 "./build/skedaddle_route_cli.exe"):
+        if os.path.exists(cand):
+            return cand
+    return "./build/skedaddle_route_cli"  # 兜底，报错时调用方自己找
+BIN = _pick_bin()
+GRAPH = "products/graph"
+
 CITIES = [("北京", 39.90, 116.40), ("天津", 39.13, 117.20), ("石家庄", 38.04, 114.51),
           ("唐山", 39.63, 118.18), ("保定", 38.87, 115.46), ("邯郸", 36.63, 114.54),
           ("秦皇岛", 39.94, 119.60), ("太原", 37.87, 112.55), ("大同", 40.09, 113.30),
@@ -28,9 +39,6 @@ CITIES = [("北京", 39.90, 116.40), ("天津", 39.13, 117.20), ("石家庄", 38
           ("南阳", 32.99, 112.53), ("西安", 34.34, 108.94), ("宝鸡", 34.36, 107.24),
           ("汉中", 33.08, 107.02), ("沈阳", 41.80, 123.43), ("大连", 38.91, 121.61),
           ("鞍山", 41.11, 122.99), ("锦州", 41.10, 121.13), ("丹东", 40.13, 124.38)]
-
-BIN = "./build/skedaddle_route_cli"
-GRAPH = "products/graph"
 
 
 def build_pairs():
