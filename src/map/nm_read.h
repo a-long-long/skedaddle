@@ -70,9 +70,9 @@ typedef struct {
     NmToc  *disp_toc;
     int     n_disp;
 
-    /* 内部：mmap 句柄（nm_close 时释放） */
-    void   *mmap;
-    size_t  mmap_sz;
+    /* 内部：.nm 文件路径（按需 fopen/fseek/fread 读段，不再整文件 mmap） */
+    char    nm_path[4096];
+    size_t  flen;            /* 文件总大小（fseek 用） */
 } NmMap;
 
 /* 打开 .nm 文件，解压 routing 段。

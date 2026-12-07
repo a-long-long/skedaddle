@@ -45,13 +45,26 @@ typedef struct {
     uint32_t offset, size;
 } NmDirEnt;
 
-static int dir_find(const uint8_t *base, size_t flen, uint32_t nsec,
-                    const char *want, NmDirEnt *out)
+/* 从 .nm 文件按偏移读取一段到 malloc buffer。返回 malloc 指针（失败 NULL），
+ * 调用方负责 free。用于读 header/目录表/段元数据 等小 KB 级。 */
+static uint8_t *nm_read_at(FILE *fp, uint64_t off, size_t len)
+{
+    uint8_t *buf = malloc(len ? len : 1);
+    if (!buf) return NULL;
+    if (fseek(fp, (long)off, SEEK_SET) != 0) { free(buf); return NULL; }
+    size_t got = fread(buf, 1, len, fp);
+    if (got != len) { free(buf); return NULL; }
+    return buf;
+}
+
+/* 在目录表中按名查找（目录表数据已读到 dirbuf，长度 dir_len） */
+static int dir_find_in(const uint8_t *dirbuf, size_t dir_len, uint32_t nsec,
+                       const char *want, NmDirEnt *out)
 {
     for (uint32_t i = 0; i < nsec; i++) {
-        size_t ent_off = NM_HEADER_SIZE + (size_t)i * NM_SECTION_HDR;
-        if (ent_off + NM_SECTION_HDR > flen) return -1;
-        const uint8_t *e = base + ent_off;
+        size_t ent_off = (size_t)i * NM_SECTION_HDR;
+        if (ent_off + NM_SECTION_HDR > dir_len) return -1;
+        const uint8_t *e = dirbuf + ent_off;
         char nm[25];
         memcpy(nm, e, 24); nm[24] = 0;
         if (strcmp(nm, want) == 0) {
@@ -88,71 +101,139 @@ static int v3_parse_toc(const uint8_t *sec, uint32_t sec_sz, uint32_t nfiles,
 }
 
 /* v3：把一个段的所有文件解压成 NmFile 数组（routing / contour 共用）。
- * 显式使用 TOC 的 raw_sz / zstd_sz，不再猜帧边界；损坏即报错，不再静默。
+ * ★ 改造（2026-12-07）：不再依赖整文件 mmap。fp 已打开；de 给出段在文件中的
+ * 偏移与大小。TOC + 名字池作为小 buffer 读入；每个文件的 zstd 帧再按偏移
+ * fread 到 malloc 临时 buffer，随后 ZSTD_decompress / 流式写临时文件。
  * tmp_dir 非 NULL 且 raw_sz > threshold 时：大文件直接流式解压到临时文件 + mmap，
  * 避免 malloc 全量解压 buffer（beijing nodes 121MB → 0MB malloc）。 */
-static int v3_load_mem_section(const uint8_t *base, size_t flen,
+static int v3_load_mem_section(FILE *fp, size_t flen,
                                const NmDirEnt *de,
                                NmFile **out_arr, int *out_n,
                                const char *tmp_dir, uint32_t mmap_threshold,
                                char *err, size_t err_sz)
 {
-    if ((size_t)de->offset + de->size > flen) {
+    if ((uint64_t)de->offset + de->size > flen) {
         if (err) snprintf(err, err_sz, "nm: %s 段越界 (off=%u size=%u flen=%zu)",
                           de->name, de->offset, de->size, flen);
         return -1;
     }
-    const uint8_t *sec = base + de->offset;
-    uint32_t nfiles = rd_u32(sec);
-    if (nfiles > 100000) {
-        if (err) snprintf(err, err_sz, "nm: %s nfiles=%u 异常", de->name, nfiles);
+    /* 读 nfiles (4B) */
+    uint8_t hdr4[4];
+    if (fseek(fp, (long)de->offset, SEEK_SET) != 0 ||
+        fread(hdr4, 1, 4, fp) != 4) {
+        if (err) snprintf(err, err_sz, "nm: %s 段头读取失败", de->name);
         return -1;
     }
-    uint32_t data_start = 0;
-    if (v3_parse_toc(sec, de->size, nfiles, &data_start) != 0) {
-        if (err) snprintf(err, err_sz, "nm: %s TOC/名字池越界", de->name);
+    uint32_t nfiles = rd_u32(hdr4);
+    if (nfiles > 100000) {
+        if (err) snprintf(err, err_sz, "nm: %s nfiles=%u 异常", de->name, nfiles);
         return -1;
     }
 
     *out_arr = NULL; *out_n = 0;
     if (nfiles == 0) return 0;
+
+    /* pass 1: 只读 TOC（nfiles*12B），扫描 max path_off 估算名字池大小 */
+    uint32_t pool_start = 4 + nfiles * NM_TOC_ENT_V3;
+    if (pool_start > de->size) {
+        if (err) snprintf(err, err_sz, "nm: %s TOC 越界", de->name);
+        return -1;
+    }
+    uint8_t *toc_buf = malloc((size_t)nfiles * NM_TOC_ENT_V3);
+    if (!toc_buf) return -1;
+    if (fread(toc_buf, 1, (size_t)nfiles * NM_TOC_ENT_V3, fp) !=
+        (size_t)nfiles * NM_TOC_ENT_V3) {
+        free(toc_buf);
+        if (err) snprintf(err, err_sz, "nm: %s TOC 读取失败", de->name);
+        return -1;
+    }
+    uint32_t max_path = 0;
+    for (uint32_t i = 0; i < nfiles; i++) {
+        uint32_t po = rd_u32(toc_buf + i * NM_TOC_ENT_V3);
+        if (po > max_path) max_path = po;
+    }
+    uint32_t head_total = pool_start + max_path + 64;   /* 段头部总长上限 */
+    if (head_total > de->size) head_total = de->size;
+    /* 回退 fp 到 de->offset+4，一次性读完整段头（TOC + 名字池） */
+    if (fseek(fp, (long)de->offset + 4, SEEK_SET) != 0) {
+        free(toc_buf);
+        if (err) snprintf(err, err_sz, "nm: %s 段头回退失败", de->name);
+        return -1;
+    }
+    uint8_t *meta = malloc(head_total ? head_total : 1);
+    if (!meta) { free(toc_buf); return -1; }
+    memcpy(meta, hdr4, 4);
+    if (fread(meta + 4, 1, head_total - 4, fp) != head_total - 4) {
+        free(meta); free(toc_buf);
+        if (err) snprintf(err, err_sz, "nm: %s 段头读取失败", de->name);
+        return -1;
+    }
+    free(toc_buf);
+
+    uint32_t data_start = 0;
+    if (v3_parse_toc(meta, head_total, nfiles, &data_start) != 0) {
+        free(meta);
+        if (err) snprintf(err, err_sz, "nm: %s TOC/名字池越界", de->name);
+        return -1;
+    }
+    uint32_t pool_avail = head_total - pool_start;
+
     NmFile *arr = calloc(nfiles, sizeof(NmFile));
-    if (!arr) return -1;
+    if (!arr) { free(meta); return -1; }
     *out_arr = arr; *out_n = (int)nfiles;
 
-    const uint8_t *dp = sec + data_start;
-    const uint8_t *dend = sec + de->size;
+    /* 数据区起始文件偏移 = de->offset + data_start */
+    uint64_t data_file_off = (uint64_t)de->offset + data_start;
+    uint64_t data_end     = (uint64_t)de->offset + de->size;
+
     for (uint32_t i = 0; i < nfiles; i++) {
-        const uint8_t *toc = sec + 4 + i * NM_TOC_ENT_V3;
+        const uint8_t *toc = meta + 4 + i * NM_TOC_ENT_V3;
         uint32_t path_off = rd_u32(toc);
         uint32_t raw_sz   = rd_u32(toc + 4);
         uint32_t zstd_sz  = rd_u32(toc + 8);
         safe_name(arr[i].name,
-                  (const char *)(sec + 4 + nfiles * NM_TOC_ENT_V3 + path_off),
-                  de->size - 4 - nfiles * NM_TOC_ENT_V3 - path_off);
+                  (const char *)(meta + pool_start + path_off),
+                  pool_avail - path_off);
 
         if (zstd_sz == 0) continue;   /* 空文件 */
-        /* ★ 先解释 RAW_FLAG 再做边界检查：RAW_FLAG 本身是标记不是大小，
-         *   拿它比 available 必然"越界"。实际存储字节数 = 原文? raw_sz : zstd_sz */
         const uint32_t stored = (zstd_sz == NM_RAW_FLAG) ? raw_sz : zstd_sz;
-        if ((size_t)(dend - dp) < stored) {
+        if (data_file_off + stored > data_end) {
+            free(meta);
             if (err) snprintf(err, err_sz, "nm: %s/%s 数据越界", de->name, arr[i].name);
             return -1;
         }
+
         if (zstd_sz == NM_RAW_FLAG) {
+            /* 原文存储：直接 fread 到 malloc */
             uint8_t *buf = malloc(raw_sz ? raw_sz : 1);
-            if (!buf) return -1;
-            memcpy(buf, dp, raw_sz);
+            if (!buf) { free(meta); return -1; }
+            if (fseek(fp, (long)data_file_off, SEEK_SET) != 0 ||
+                fread(buf, 1, raw_sz, fp) != raw_sz) {
+                free(buf); free(meta);
+                if (err) snprintf(err, err_sz, "nm: %s/%s 原文读取失败", de->name, arr[i].name);
+                return -1;
+            }
             arr[i].data = buf;
             arr[i].size = raw_sz;
         } else {
             if (raw_sz == 0) {
+                free(meta);
                 if (err) snprintf(err, err_sz, "nm: %s/%s zstd 帧但 raw_sz=0",
                                   de->name, arr[i].name);
                 return -1;
             }
-            /* ★ 大文件流式解压：ZSTD_DStream 边解压边写临时文件 + mmap，
-             *   峰值只占一块 64KB buffer，不是 raw_sz 全量 */
+            /* 先把 zstd 帧读到一块 malloc 临时 buffer（KB 级） */
+            uint8_t *src = malloc(zstd_sz ? zstd_sz : 1);
+            if (!src) { free(meta); return -1; }
+            if (fseek(fp, (long)data_file_off, SEEK_SET) != 0 ||
+                fread(src, 1, zstd_sz, fp) != zstd_sz) {
+                free(src); free(meta);
+                if (err) snprintf(err, err_sz, "nm: %s/%s zstd 帧读取失败", de->name, arr[i].name);
+                return -1;
+            }
+
+            /* ★ 大文件流式解压：ZSTD_DStream 边解压边写临时文件 + mmap */
+            int used = 0;
             if (tmp_dir && raw_sz > mmap_threshold) {
                 char tmppath[4096];
                 snprintf(tmppath, sizeof(tmppath), "%s/nm_%s.payload",
@@ -161,7 +242,7 @@ static int v3_load_mem_section(const uint8_t *base, size_t flen,
                 if (tf) {
                     ZSTD_DStream *zds = ZSTD_createDStream();
                     ZSTD_initDStream(zds);
-                    ZSTD_inBuffer  in  = { dp, zstd_sz, 0 };
+                    ZSTD_inBuffer  in  = { src, zstd_sz, 0 };
                     uint8_t chunk[64 * 1024];
                     size_t total_out = 0;
                     int ok = 1;
@@ -173,7 +254,7 @@ static int v3_load_mem_section(const uint8_t *base, size_t flen,
                             fwrite(chunk, 1, outb.pos, tf);
                             total_out += outb.pos;
                         }
-                        if (r == 0) break;   /* 帧结束 */
+                        if (r == 0) break;
                     }
                     ZSTD_freeDStream(zds);
                     fclose(tf);
@@ -186,126 +267,194 @@ static int v3_load_mem_section(const uint8_t *base, size_t flen,
                             arr[i].mapped     = 1;
                             arr[i].mmap_base  = p;
                             arr[i].mapped_len = mlen;
-                            dp += stored;
-                            continue;
+                            used = 1;
+                        } else {
+                            if (p) sk_munmap(p, mlen);
+                            remove(tmppath);
                         }
-                        if (p) sk_munmap(p, mlen);
+                    } else {
+                        remove(tmppath);
                     }
-                    remove(tmppath);
                 }
             }
-            /* 老路径：malloc 全量解压（小文件 / mmap 失败兜底） */
-            uint8_t *buf = malloc(raw_sz);
-            if (!buf) return -1;
-            size_t got = ZSTD_decompress(buf, raw_sz, dp, zstd_sz);
-            if (ZSTD_isError(got) || got != raw_sz) {
-                free(buf);
-                if (err) snprintf(err, err_sz, "nm: %s/%s 解压失败（文件损坏？）",
-                                  de->name, arr[i].name);
-                return -1;
+            if (!used) {
+                /* 老路径：malloc 全量解压（小文件 / mmap 失败兜底） */
+                uint8_t *buf = malloc(raw_sz);
+                if (!buf) { free(src); free(meta); return -1; }
+                size_t got = ZSTD_decompress(buf, raw_sz, src, zstd_sz);
+                if (ZSTD_isError(got) || got != raw_sz) {
+                    free(buf); free(src); free(meta);
+                    if (err) snprintf(err, err_sz, "nm: %s/%s 解压失败（文件损坏？）",
+                                      de->name, arr[i].name);
+                    return -1;
+                }
+                arr[i].data = buf;
+                arr[i].size = raw_sz;
             }
-            arr[i].data = buf;
-            arr[i].size = raw_sz;
+            free(src);
         }
-        dp += stored;
+        data_file_off += stored;
     }
+    free(meta);
     return 0;
 }
 
-/* v3 主路径 */
-static int nm_open_v3(uint8_t *base, size_t flen, NmMap *out,
+/* v3 主路径：fp 已打开且已读 128B header（hdr 指向 128B buffer），flen 为文件长度。
+ * 不再依赖整文件 mmap，而是按偏移 fread 各段元数据 + 数据。 */
+static int nm_open_v3(FILE *fp, const uint8_t *hdr, size_t flen, NmMap *out,
                       const char *tmp_dir, uint32_t mmap_threshold,
                       char *err, size_t err_sz)
 {
     /* header CRC（OBF 式打开即校验；损坏文件在门口报错） */
-    uint8_t hdr[NM_HEADER_SIZE];
-    memcpy(hdr, base, NM_HEADER_SIZE);
-    const uint32_t crc_stored = rd_u32(hdr + 28);
-    memset(hdr + 28, 0, 4);
-    if (nm_crc32(hdr, NM_HEADER_SIZE) != crc_stored) {
+    uint8_t hdr_cpy[NM_HEADER_SIZE];
+    memcpy(hdr_cpy, hdr, NM_HEADER_SIZE);
+    const uint32_t crc_stored = rd_u32(hdr_cpy + 28);
+    memset(hdr_cpy + 28, 0, 4);
+    if (nm_crc32(hdr_cpy, NM_HEADER_SIZE) != crc_stored) {
         if (err) snprintf(err, err_sz, "nm: header CRC 不符（文件损坏或截断）");
         return -1;
     }
 
-    uint32_t nsec = rd_u32(base + 8);
+    uint32_t nsec = rd_u32(hdr + 8);
+    /* 读目录表：nsec × 32B（最多 128B 级），紧跟 header */
+    size_t dir_len = (size_t)nsec * NM_SECTION_HDR;
+    if ((uint64_t)NM_HEADER_SIZE + dir_len > flen) {
+        if (err) snprintf(err, err_sz, "nm: 目录表越界");
+        return -1;
+    }
+    uint8_t *dirbuf = nm_read_at(fp, NM_HEADER_SIZE, dir_len);
+    if (!dirbuf) {
+        if (err) snprintf(err, err_sz, "nm: 目录表读取失败");
+        return -1;
+    }
     NmDirEnt dr, dd, dc, da;
-    if (dir_find(base, flen, nsec, "routing", &dr) != 0) {
+    if (dir_find_in(dirbuf, dir_len, nsec, "routing", &dr) != 0) {
+        free(dirbuf);
         if (err) snprintf(err, err_sz, "nm: 目录表缺 routing 段");
         return -1;
     }
-    int has_disp    = (dir_find(base, flen, nsec, "disp",    &dd) == 0);
-    int has_contour = (dir_find(base, flen, nsec, "contour", &dc) == 0);
-    int has_addr    = (dir_find(base, flen, nsec, "address", &da) == 0);
+    int has_disp    = (dir_find_in(dirbuf, dir_len, nsec, "disp",    &dd) == 0);
+    int has_contour = (dir_find_in(dirbuf, dir_len, nsec, "contour", &dc) == 0);
+    int has_addr    = (dir_find_in(dirbuf, dir_len, nsec, "address", &da) == 0);
+    free(dirbuf);
 
-    if (v3_load_mem_section(base, flen, &dr, &out->routing, &out->n_routing,
+    if (v3_load_mem_section(fp, flen, &dr, &out->routing, &out->n_routing,
                             tmp_dir, mmap_threshold, err, err_sz) != 0)
         return -1;
     if (has_contour &&
-        v3_load_mem_section(base, flen, &dc, &out->contour, &out->n_contour,
+        v3_load_mem_section(fp, flen, &dc, &out->contour, &out->n_contour,
                             tmp_dir, mmap_threshold, err, err_sz) != 0)
         return -1;
     /* address 段（可选）：与 routing 同为"打开即全解压"——一个省的子库
      * 就几 MB，预解压换"加载后零 mmap 读"，合并端直接拿内存 buffer。 */
     if (has_addr &&
-        v3_load_mem_section(base, flen, &da, &out->address, &out->n_address,
+        v3_load_mem_section(fp, flen, &da, &out->address, &out->n_address,
                             tmp_dir, mmap_threshold, err, err_sz) != 0)
         return -1;
 
     /* disp 段：只建 TOC，不解压（O(文件数)，不再全段扫描帧头） */
     if (has_disp && dd.size >= 4) {
-        if ((size_t)dd.offset + dd.size > flen) {
+        if ((uint64_t)dd.offset + dd.size > flen) {
             if (err) snprintf(err, err_sz, "nm: disp 段越界");
             return -1;
         }
-        const uint8_t *sec = base + dd.offset;
-        uint32_t nfiles = rd_u32(sec);
+        /* 读 nfiles (4B) */
+        uint8_t hdr4[4];
+        if (fseek(fp, (long)dd.offset, SEEK_SET) != 0 ||
+            fread(hdr4, 1, 4, fp) != 4) {
+            if (err) snprintf(err, err_sz, "nm: disp 段头读取失败");
+            return -1;
+        }
+        uint32_t nfiles = rd_u32(hdr4);
         if (nfiles > 1000000) {
             if (err) snprintf(err, err_sz, "nm: disp nfiles=%u 异常", nfiles);
             return -1;
         }
+        uint32_t pool_start = 4 + nfiles * NM_TOC_ENT_V3;
+        if (pool_start > dd.size) {
+            if (err) snprintf(err, err_sz, "nm: disp TOC 越界");
+            return -1;
+        }
+        /* pass 1: 读 TOC */
+        uint8_t *toc_buf = malloc((size_t)nfiles * NM_TOC_ENT_V3);
+        if (!toc_buf) return -1;
+        if (fread(toc_buf, 1, (size_t)nfiles * NM_TOC_ENT_V3, fp) !=
+            (size_t)nfiles * NM_TOC_ENT_V3) {
+            free(toc_buf);
+            if (err) snprintf(err, err_sz, "nm: disp TOC 读取失败");
+            return -1;
+        }
+        uint32_t max_path = 0;
+        for (uint32_t i = 0; i < nfiles; i++) {
+            uint32_t po = rd_u32(toc_buf + i * NM_TOC_ENT_V3);
+            if (po > max_path) max_path = po;
+        }
+        uint32_t head_total = pool_start + max_path + 64;
+        if (head_total > dd.size) head_total = dd.size;
+        /* 回退 fp 到 dd.offset + 4 */
+        if (fseek(fp, (long)dd.offset + 4, SEEK_SET) != 0) {
+            free(toc_buf);
+            if (err) snprintf(err, err_sz, "nm: disp 段头回退失败");
+            return -1;
+        }
+        uint8_t *meta = malloc(head_total ? head_total : 1);
+        if (!meta) { free(toc_buf); return -1; }
+        memcpy(meta, hdr4, 4);
+        if (fread(meta + 4, 1, head_total - 4, fp) != head_total - 4) {
+            free(meta); free(toc_buf);
+            if (err) snprintf(err, err_sz, "nm: disp 段头读取失败");
+            return -1;
+        }
+        free(toc_buf);
+
         uint32_t data_start = 0;
-        if (v3_parse_toc(sec, dd.size, nfiles, &data_start) != 0) {
+        if (v3_parse_toc(meta, head_total, nfiles, &data_start) != 0) {
+            free(meta);
             if (err) snprintf(err, err_sz, "nm: disp TOC/名字池越界");
             return -1;
         }
+        uint32_t pool_need = head_total - pool_start;
         if (nfiles > 0) {
             NmToc *toc = calloc(nfiles, sizeof(NmToc));
-            if (!toc) return -1;
+            if (!toc) { free(meta); return -1; }
             out->disp_toc = toc;
             out->n_disp = (int)nfiles;
-            const uint8_t *dp = sec + data_start;
-            const uint8_t *dend = sec + dd.size;
+            /* disp 段数据区的文件偏移 = dd.offset + data_start */
+            uint64_t data_file_off = (uint64_t)dd.offset + data_start;
+            uint64_t data_end     = (uint64_t)dd.offset + dd.size;
             for (uint32_t i = 0; i < nfiles; i++) {
-                const uint8_t *e = sec + 4 + i * NM_TOC_ENT_V3;
+                const uint8_t *e = meta + 4 + i * NM_TOC_ENT_V3;
                 uint32_t path_off = rd_u32(e);
                 uint32_t raw_sz   = rd_u32(e + 4);
                 uint32_t zstd_sz  = rd_u32(e + 8);
                 safe_name(toc[i].name,
-                          (const char *)(sec + 4 + nfiles * NM_TOC_ENT_V3 + path_off),
-                          dd.size - 4 - nfiles * NM_TOC_ENT_V3 - path_off);
+                          (const char *)(meta + pool_start + path_off),
+                          pool_need - path_off);
                 toc[i].raw_size = raw_sz;
-                toc[i].zstd_offset = (uint32_t)(dp - base);
+                /* zstd_offset 保留文件偏移语义（与旧 mmap 基址等价） */
+                toc[i].zstd_offset = (uint32_t)data_file_off;
                 if (zstd_sz == 0) {
                     toc[i].zstd_size = 0;
                     continue;
                 }
-                /* ★ 先解释 RAW_FLAG 再做边界检查（同 v3_load_mem_section） */
                 const uint32_t stored =
                     (zstd_sz == NM_RAW_FLAG) ? raw_sz : zstd_sz;
-                if ((size_t)(dend - dp) < stored) {
+                if (data_file_off + stored > data_end) {
+                    free(meta);
                     if (err) snprintf(err, err_sz, "nm: disp/%s 数据越界", toc[i].name);
                     return -1;
                 }
                 if (zstd_sz == NM_RAW_FLAG) {
                     toc[i].flags = 1;
                     toc[i].zstd_size = raw_sz;
-                    dp += raw_sz;
+                    data_file_off += raw_sz;
                 } else {
                     toc[i].zstd_size = zstd_sz;
-                    dp += zstd_sz;
+                    data_file_off += zstd_sz;
                 }
             }
         }
+        free(meta);
     }
     return 0;
 }
@@ -314,38 +463,62 @@ int nm_open(const char *path, NmMap *out, char *err, size_t err_sz)
 {
     memset(out, 0, sizeof(*out));
 
-    size_t flen = 0;
-    uint8_t *base = (uint8_t *)sk_mmap_file(path, &flen);
-    if (!base) {
-        if (err) snprintf(err, err_sz, "nm: 无法 mmap %s", path);
+    FILE *fp = fopen(path, "rb");
+    if (!fp) {
+        if (err) snprintf(err, err_sz, "nm: 无法打开 %s", path);
         return -1;
     }
-    out->mmap = base;
-    out->mmap_sz = flen;
+    /* 文件大小 */
+    if (fseek(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
+        if (err) snprintf(err, err_sz, "nm: fseek END 失败 %s", path);
+        return -1;
+    }
+    long fl = ftell(fp);
+    if (fl < 0) {
+        fclose(fp);
+        if (err) snprintf(err, err_sz, "nm: ftell 失败 %s", path);
+        return -1;
+    }
+    size_t flen = (size_t)fl;
+    if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return -1; }
+    out->flen = flen;
 
     if (flen < NM_HEADER_SIZE) {
+        fclose(fp);
         if (err) snprintf(err, err_sz, "nm: 文件太小 (%zu < %d)", flen, NM_HEADER_SIZE);
         nm_close(out); return -1;
     }
-    uint32_t magic = rd_u32(base + 0);
-    uint32_t ver   = rd_u32(base + 4);
+
+    /* 读 128B header */
+    uint8_t hdr[NM_HEADER_SIZE];
+    if (fread(hdr, 1, NM_HEADER_SIZE, fp) != NM_HEADER_SIZE) {
+        fclose(fp);
+        if (err) snprintf(err, err_sz, "nm: header 读取失败 %s", path);
+        return -1;
+    }
+    uint32_t magic = rd_u32(hdr + 0);
+    uint32_t ver   = rd_u32(hdr + 4);
     if (magic != NM_MAGIC) {
+        fclose(fp);
         if (err) snprintf(err, err_sz, "nm: magic 错 (0x%08X)", magic);
         nm_close(out); return -1;
     }
     if (ver != 3u) {
-        /* v2 兼容路径已删：旧产物没有 CRC、TOC 不带压缩大小，只能猜帧边界。
-         * 明确报错并给出出路，而不是静默兼容一份可能损坏的文件。 */
+        fclose(fp);
         if (err) snprintf(err, err_sz,
                           "nm: 版本 %u 不再支持（v2 兼容已删除，请用 "
                           "nm_pack --in=<省目录> --out=<省>.nm 重转）", ver);
         nm_close(out); return -1;
     }
     out->version = ver;
-    out->bbox_w = rd_i32(base + 12);
-    out->bbox_e = rd_i32(base + 16);
-    out->bbox_s = rd_i32(base + 20);
-    out->bbox_n = rd_i32(base + 24);
+    out->bbox_w = rd_i32(hdr + 12);
+    out->bbox_e = rd_i32(hdr + 16);
+    out->bbox_s = rd_i32(hdr + 20);
+    out->bbox_n = rd_i32(hdr + 24);
+
+    /* 保存路径（后续 nm_disp_decompress 按需 fopen 用） */
+    snprintf(out->nm_path, sizeof(out->nm_path), "%s", path);
 
     /* 自动检测临时目录（大文件流式解压 mmap 用） */
     const char *tmpdir = getenv("SKEDADDLE_TMPDIR");
@@ -355,7 +528,8 @@ int nm_open(const char *path, NmMap *out, char *err, size_t err_sz)
     /* 默认阈值：1MB 以上走 mmap 路径 */
     uint32_t threshold = 1u * 1024 * 1024;
 
-    int rc = nm_open_v3(base, flen, out, tmpdir, threshold, err, err_sz);
+    int rc = nm_open_v3(fp, hdr, flen, out, tmpdir, threshold, err, err_sz);
+    fclose(fp);
     if (rc != 0) nm_close(out);
     return rc;
 }
@@ -393,25 +567,33 @@ int nm_disp_decompress(const NmMap *m, const char *name,
     if (!m || !m->disp_toc || !out_data || !out_size) return -1;
     for (int i = 0; i < m->n_disp; i++) {
         if (strcmp(m->disp_toc[i].name, name) != 0) continue;
-        NmToc *t = &m->disp_toc[i];
-        uint8_t *base = (uint8_t *)m->mmap;
-        if ((size_t)t->zstd_offset > m->mmap_sz ||
-            (size_t)t->zstd_offset + t->zstd_size > m->mmap_sz) return -1;
-        uint8_t *src = base + t->zstd_offset;
+        const NmToc *t = &m->disp_toc[i];
+        /* 边界检查：zstd_offset/zstd_size 都应在文件长度内 */
+        if ((size_t)t->zstd_offset > m->flen ||
+            (size_t)t->zstd_offset + t->zstd_size > m->flen) return -1;
+
+        /* 按需 fopen + fseek + fread zstd 帧到临时 buffer */
+        FILE *fp = fopen(m->nm_path, "rb");
+        if (!fp) return -1;
+        uint8_t *src = malloc(t->zstd_size ? t->zstd_size : 1);
+        if (!src) { fclose(fp); return -1; }
+        int rd_ok = (fseek(fp, (long)t->zstd_offset, SEEK_SET) == 0 &&
+                     fread(src, 1, t->zstd_size, fp) == t->zstd_size);
+        fclose(fp);
+        if (!rd_ok) { free(src); return -1; }
 
         /* TOC 显式标记原文存储（不再用"压缩后恰好等于原大小"启发式） */
         if (t->flags & 1u) {
-            uint8_t *buf = malloc(t->raw_size ? t->raw_size : 1);
-            if (!buf) return -1;
-            memcpy(buf, src, t->raw_size);
-            *out_data = buf;
+            /* 原文：src 即 raw_sz 字节，直接交回 */
+            *out_data = src;
             *out_size = t->raw_size;
             return 0;
         }
         /* zstd：帧大小来自 TOC，不再 findFrame */
         uint8_t *buf = malloc(t->raw_size ? t->raw_size : 1);
-        if (!buf) return -1;
+        if (!buf) { free(src); return -1; }
         size_t decomp_sz = ZSTD_decompress(buf, t->raw_size, src, t->zstd_size);
+        free(src);
         if (ZSTD_isError(decomp_sz) || decomp_sz != t->raw_size) {
             free(buf);
             return -1;
@@ -449,12 +631,7 @@ void nm_close(NmMap *m)
 
     free(m->disp_toc);
     m->disp_toc = NULL;
-    if (m->mmap) {
-        /* 平台层 sk_munmap：POSIX munmap / Windows UnmapViewOfFile+CloseHandle。
-         * v3 修复：此前 Windows 分支直接不释放，反复开图会泄映射句柄。 */
-        sk_munmap(m->mmap, m->mmap_sz);
-        m->mmap = NULL;
-    }
+    /* 整文件 mmap 已移除：m->mmap / m->mmap_sz 字段删除，不再 sk_munmap */
 }
 
 /* 2a：把 NmFile 内存块包装成 NMBinFile（mapped=0, malloc 模式）
@@ -599,8 +776,12 @@ int nm_disp_load_nmbin(const NmMap *m, const char *name, NMBinFile *out)
     uint8_t *buf = NULL; uint32_t sz = 0;
     if (nm_disp_decompress(m, name, &buf, &sz) != 0) return -1;
 
-    /* 复用 nm_wrap_to_nmbin 的解析：临时包一个 NmFile */
+    /* 复用 nm_wrap_to_nmbin 的解析：临时包一个 NmFile。
+     * ★ 必须 memset 清零：nf.mapped/mmap_base/mapped_len 不初始化会读到栈上垃圾，
+     *   导致 nm_wrap_to_nmbin_mmap 把 buffer 误判为 mmap，后续 nmbin_close
+     *   拿垃圾指针去 sk_munmap → 崩溃。 */
     NmFile nf;
+    memset(&nf, 0, sizeof(nf));
     nf.data = buf; nf.size = sz;
     int rc = nm_wrap_to_nmbin(&nf, 0, 0, out);
     if (rc != 0) {
