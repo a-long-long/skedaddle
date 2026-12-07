@@ -280,8 +280,9 @@ static int wbuf(FILE *f, const void *p, size_t n)
 /* 4GB 上限检查：uint32 offset 格式，超了必须明确报错而不是静默截断 */
 static int over_4g(FILE *f, const char *what)
 {
-    long pos = ftell(f);
-    if (pos > (long)0xFFFFFFF0u) {
+    /* 用 long long 避免 32 位 long 下 0xFFFFFFF0u 强转成 -16 的陷阱 */
+    long long pos = _ftelli64(f);
+    if (pos > (long long)0xFFFFFFF0LL) {
         fprintf(stderr, "ERROR: %s 已超 4GB（.nm v3 为 uint32 偏移，单省打包上限），"
                         "全国级数据请按省拆分\n", what);
         return 1;
