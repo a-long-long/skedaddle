@@ -76,12 +76,14 @@ int main(int argc, char **argv)
             sqlite3_close(db);
             printf("内嵌地名库: place=%lld gram=%lld alarm=%lld gram_join=%d\n",
                    np, ng, na, join_ok);
-            if (np <= 0 || ng <= 0 || !join_ok) {
-                fprintf(stderr, "✗ 内嵌地名库数据不完整\n");
+            /* 空地名库是合法降级（如用澳门库抽 beijing bbox）——warn 不失败。
+             * 只在「有记录但 gram↔place join 不通」时报错（schema 损坏特征）。 */
+            if (np > 0 && ng > 0 && !join_ok) {
+                fprintf(stderr, "✗ 内嵌地名库 schema 损坏（gram 无法 join place）\n");
                 mapset_free(&ms);
                 return 1;
             }
-            printf("NM-ADDR-OK\n");
+            printf(np > 0 ? "NM-ADDR-OK\n" : "NM-ADDR-EMPTY（合法降级）\n");
         }
     }
 
