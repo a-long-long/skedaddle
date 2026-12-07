@@ -1,9 +1,11 @@
 /* nm_read.h — 读取 .nm 单文件格式（skedaddle_nm_pack 产物）
  *
  * 格式（见 tools/nm_pack.c 注释）：
- *   Header 128B: magic/NMAP, version, nsec, bbox(w,e,s,n)
- *   Section 目录表 nsec × 32B: name[24], offset, size
- *   Section 数据：每 section 内 [nfiles(4B)][TOC(nfiles×8B)][文件名池][zstd 数据]
+ *   Header 128B: magic/NMAP, version, nsec, bbox(w,e,s,n)；v3 另有 header CRC32
+ *   Section 目录表 nsec × 32B: name[24], offset（段内头）, size（含内部头）
+ *   Section 内部：[nfiles][TOC nfiles×(v3:12B / v2:8B)][文件名池][数据]
+ *     v3 TOC: path_off + raw_sz + zstd_sz（0=空文件，0xFFFFFFFF=未压缩原文）
+ *     v2 TOC: path_off + raw_sz（读取端扫描 zstd 帧头猜边界，仅兼容旧产物）
  *
  * 第一步：nm_open() + routing 段解压到内存。
  * 2a：把 NmFile 包装成 NMBinFile 塞进 MapSrc。
@@ -30,13 +32,15 @@ typedef struct {
 typedef struct {
     char     name[64];
     uint32_t zstd_offset;  /* 在 .nm 文件 mmap 中的偏移 */
-    uint32_t zstd_size;    /* 压缩后大小 */
+    uint32_t zstd_size;    /* 存储字节数（zstd 帧或原文） */
     uint32_t raw_size;     /* 原始大小（解压后） */
+    uint32_t flags;        /* bit0: 1=原文存储（v3 显式标记；v2 由启发式推断） */
 } NmToc;
 
 typedef struct {
     /* header */
-    int32_t bbox_w, bbox_e, bbox_s, bbox_n;   /* e7 */
+    uint32_t version;                        /* 2 或 3 */
+    int32_t bbox_w, bbox_e, bbox_s, bbox_n;  /* e7 */
 
     /* routing 段解压后的文件列表（全部预解压到内存） */
     NmFile *routing;       /* malloc 数组 */

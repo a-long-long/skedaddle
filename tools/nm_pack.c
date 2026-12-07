@@ -3,33 +3,45 @@
  * 背景（PLAN.md §50 之后的新工作，2026-12-06）：
  *   现在一个省是几十个文件（nodes.bin / edges.bin / t_X_Y.areas ...），
  *   Windows 上同时 mmap 几百个文件会撞 168 句柄上限（PROGRESS 已踩过）。
- *   打包成单文件后：
- *     - 一个省 = 一个 mmap 句柄（不再吃满 Windows 限制）
- *     - 分发只需拷 1 个文件（不再是 270+ 个 tile）
- *     - 磁盘占用：routing 不压缩（热数据），disp tiles 可后续接 zstd
+ *   打包成单文件后：一个省 = 一个 mmap 句柄；分发只需拷 1 个文件；
+ *   zstd 压缩后磁盘占用约 30%（325MB → 98MB）。
  *
- * v1 格式（先跑通闭环，压缩留 v2）：
+ * v3 格式（2026-12-07 对照 OBF 排缺陷后修订，见 PROGRESS §二十三）：
  *
- *   ┌─ NM Header（128 字节）──────────────────────────┐
+ *   ┌─ NM Header（128 字节）───────────────────────────┐
  *   │ magic   "NMAP"          4 字节                    │
- *   │ version  uint32 = 1     4 字节                    │
+ *   │ version  uint32 = 3     4 字节                    │
  *   │ nsec    uint32          section 个数               │
- *   │ bbox_w  int32 e7       西                       │
- *   │ bbox_e  int32 e7       东                       │
- *   │ bbox_s  int32 e7       南                       │
- *   │ bbox_n  int32 e7       北                       │
- *   │ reserved 76 字节                                        │
+ *   │ bbox_w/e/s/n int32 e7  16 字节                    │
+ *   │ crc32   uint32 @28 —— header 前 128B 的 CRC
+ *   │        （计算时 crc 字段置 0；OBF 式打开即校验）    │
+ *   │ reserved 96 字节                                        │
  *   └──────────────────────────────────────────────────┘
  *   ┌─ Section 目录表（nsec × 32 字节）────────────────┐
  *   │ name[24]  char    section 名（NUL 终止）           │
- *   │ offset    uint32   从文件头算起                  │
- *   │ size      uint32   字节数                        │
+ *   │ offset    uint32   段内头（nfiles）起始，文件头算起 │
+ *   │ size      uint32   含内部头的整段字节数             │
  *   └──────────────────────────────────────────────────┘
- *   ┌─ Section 数据（顺序拼接）───────────────────────┐
- *   │  <routing: nodes.bin + edges.bin + ...>          │
- *   │  <disp: t_X_Y.areas/lines/polyrefs>              │
- *   │  ...                                              │
+ *   ┌─ Section（内部布局，三段相同）───────────────────┐
+ *   │ nfiles  uint32                                    │
+ *   │ TOC nfiles × 12B: path_off u32 + raw_sz u32
+ *   │                   + zstd_sz u32                   │
+ *   │   zstd_sz==0         空文件（不占数据）            │
+ *   │   zstd_sz==0xFFFFFFFF 未压缩存原文（raw_sz 字节）  │
+ *   │   其它               zstd 帧（边界显式可寻，不再   │
+ *   │                     让读取端 findFrame 猜）        │
+ *   │ 文件名池（NUL 终止拼接，对齐 4）                   │
+ *   │ 数据区：按 TOC 顺序拼接的 zstd 帧或原文            │
  *   └──────────────────────────────────────────────────┘
+ *
+ * 缺陷修订对照（v2 → v3）：
+ *   - TOC 补 zstd_sz：读取端不再扫描猜帧边界；损坏数据不再被静默当原文复制
+ *   - 目录表 offset/size 指向真实段头（v2 回写的是 zstd 数据起点，读取端只能顺序猜）
+ *   - header 加 CRC32
+ *   - 不再二次 slurp 全部文件（v2 为拿 size 把几 GB 重读一遍）
+ *   - 默认压缩级别 19→9（耗时数量级差，压缩率差 <2%），--level 可调
+ *   - .gz/.zst/.zstd 文件不再二次压缩（chunks.json.gz 双重压缩纯浪费）
+ *   - ftell 超 4GB 明确报错（uint32 offset 格式上限，全国级打包会撞）
  *
  * 用法：
  *   skedaddle_nm_pack --in=products/graph/beijing --out=products/maps/beijing.nm
@@ -44,16 +56,27 @@
 #include <sys/stat.h>
 #include <zstd.h>
 
+#include "../src/map/nm_crc32.h"
+
 #define NM_MAGIC   0x4E4D4150u   /* "NMAP" */
-#define NM_VERSION 2u
+#define NM_VERSION 3u
 #define NM_HEADER_SIZE   128u
 #define NM_SECTION_HDR   32u     /* name[24] + offset(4) + size(4) */
+#define NM_TOC_ENT       12u     /* path_off(4) + raw_sz(4) + zstd_sz(4) */
+#define NM_RAW_FLAG      0xFFFFFFFFu
 
 typedef struct {
     char     name[24];
     uint32_t offset;
     uint32_t size;
 } NmSection;
+
+/* TOC 条目（写数据时收集，最后统一回写，避免二次 slurp） */
+typedef struct {
+    uint32_t path_off;
+    uint32_t raw_sz;
+    uint32_t zstd_sz;
+} NmTocEnt;
 
 /* 递归收集目录下所有文件（平铺，记录相对路径） */
 typedef struct {
@@ -116,9 +139,9 @@ static int walk_dir(const char *root, const char *sub, FileList *fl)
 }
 
 /* 按前缀分 section
- *   routing（热，不压缩）：nodes/edges/edgelist/rev/lanes/restrictions —— 算路随机读
- *   disp（冷，zstd 压缩）：t_X_Y.* + areas/lines/polyrefs/names/tiles/chunks/disp.idx/manifest
- *   contour：beijing_contour* —— 等高线
+ *   routing（热）：nodes/edges/rev/lanes/restrictions —— 算路随机读
+ *   disp（冷）  ：t_X_Y.* + areas/lines/polyrefs/names/tiles/edgelist/chunks/disp.idx/manifest
+ *   contour    ：文件名含 contour 的等高线
  */
 static const char *section_of(const char *rel)
 {
@@ -128,8 +151,8 @@ static const char *section_of(const char *rel)
     /* 显示层 tile */
     if (strncmp(rel, "t_", 2) == 0) return "disp";
 
-    /* 显示层非 tile 数据（areas/lines/polyrefs/names/tiles/edgelist/chunks/disp.idx/manifest）
-     * 注意：edgelist.bin 是渲染用（按 tile 排序的边显示层），不是算路用——归 disp 压缩 */
+    /* 显示层非 tile 数据。注意：edgelist.bin 是渲染用（按 tile 排序的边显示层），
+     * 不是算路用——归 disp 压缩 */
     static const char *disp_files[] = {
         "areas.bin", "lines.bin", "polyrefs.bin", "names.bin",
         "tiles.bin", "edgelist.bin", "chunks.json", "chunks.json.gz",
@@ -139,12 +162,12 @@ static const char *section_of(const char *rel)
         if (strcmp(rel, disp_files[i]) == 0) return "disp";
     }
 
-    /* 其他全部归 routing（nodes/edges/edgelist/rev/lanes/restrictions/lane_names） */
+    /* 其他全部归 routing（nodes/edges/rev/lanes/restrictions/lane_names） */
     return "routing";
 }
 
-/* 读整个文件到 malloc buffer（不依赖 stat，fseek+ftell 拿真实大小）。
- * 返回 malloc 指针（调用方 free），*out_sz 拿到字节数；失败返回 NULL。 */
+/* 读整个文件到 malloc buffer。返回 malloc 指针（调用方 free），
+ * *out_sz 拿到实际读到的字节数；失败返回 NULL。 */
 static uint8_t *slurp(const char *path, uint32_t *out_sz)
 {
     FILE *df = fopen(path, "rb");
@@ -162,6 +185,8 @@ static uint8_t *slurp(const char *path, uint32_t *out_sz)
         got += (uint32_t)r;
     }
     fclose(df);
+    /* 读不满（IO 错误）按失败处理——v2 会静默少读写出错位数据 */
+    if (got != (uint32_t)fsz) { free(buf); return NULL; }
     *out_sz = got;
     return buf;
 }
@@ -177,7 +202,6 @@ static int parse_bbox(const char *dir, int32_t *s, int32_t *w, int32_t *n, int32
     int rc = -1;
     while (fgets(line, sizeof(line), mf)) {
         if (strncmp(line, "bbox_e7", 7) == 0) {
-            /* 形如: bbox_e7 390994734 1153757361 412571821 1175278147 */
             int32_t a, b, c, d;
             if (sscanf(line + 7, "%d %d %d %d", &a, &b, &c, &d) == 4) {
                 *s = a; *w = b; *n = c; *e = d;
@@ -190,16 +214,46 @@ static int parse_bbox(const char *dir, int32_t *s, int32_t *w, int32_t *n, int32
     return rc;
 }
 
+/* 已压缩文件不再二次压缩（chunks.json.gz 双重压缩纯浪费 CPU 和体积） */
+static int already_compressed(const char *rel)
+{
+    static const char *sfx[] = { ".gz", ".zst", ".zstd", ".xz", ".zip" };
+    for (size_t i = 0; i < sizeof(sfx)/sizeof(sfx[0]); i++) {
+        size_t L = strlen(rel), S = strlen(sfx[i]);
+        if (L > S && strcasecmp(rel + L - S, sfx[i]) == 0) return 1;
+    }
+    return 0;
+}
+
 static int cmp_str(const void *a, const void *b)
 {
     const char *const *sa = a, *const *sb = b;
     return strcmp(*sa, *sb);
 }
 
+/* fwrite + 出错即崩（半截 .nm 比报错更糟） */
+static int wbuf(FILE *f, const void *p, size_t n)
+{
+    return fwrite(p, 1, n, f) == n ? 0 : -1;
+}
+
+/* 4GB 上限检查：uint32 offset 格式，超了必须明确报错而不是静默截断 */
+static int over_4g(FILE *f, const char *what)
+{
+    long pos = ftell(f);
+    if (pos > (long)0xFFFFFFF0u) {
+        fprintf(stderr, "ERROR: %s 已超 4GB（.nm v3 为 uint32 偏移，单省打包上限），"
+                        "全国级数据请按省拆分\n", what);
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *in = NULL, *out = NULL;
     int list_only = 0;
+    int level = 9;   /* v3 默认 9：与 19 相比压缩率差 <2%，耗时差一个数量级 */
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         size_t L = strlen(a);
@@ -209,10 +263,14 @@ int main(int argc, char **argv)
             out = a + 6;
         } else if (strcmp(a, "--list") == 0) {
             list_only = 1;
+        } else if (L > 9 && strncmp(a, "--level=", 8) == 0) {
+            level = atoi(a + 8);
+            if (level < 1) level = 1;
+            if (level > 19) level = 19;
         }
     }
     if (!in || (!out && !list_only)) {
-        fprintf(stderr, "用法: %s --in=<省目录> --out=<输出.nm> [--list]\n", argv[0]);
+        fprintf(stderr, "用法: %s --in=<省目录> --out=<输出.nm> [--list] [--level=1..19]\n", argv[0]);
         return 1;
     }
 
@@ -240,7 +298,7 @@ int main(int argc, char **argv)
     }
 
     printf("=== nm_pack ===\n");
-    printf("输入目录: %s\n", in);
+    printf("输入目录: %s（zstd level %d）\n", in, level);
     printf("  routing : %u 文件, %u 字节\n", n_route, sz_route);
     printf("  disp    : %u 文件, %u 字节\n", n_disp, sz_disp);
     printf("  contour : %u 文件, %u 字节\n", n_contour, sz_contour);
@@ -264,13 +322,10 @@ int main(int argc, char **argv)
     strcpy(sec[1].name, "disp");
     strcpy(sec[2].name, "contour");
 
-    /* section 数据起始偏移 = header + 目录表 */
-    uint32_t base = NM_HEADER_SIZE + 3 * NM_SECTION_HDR;
-    sec[0].offset = base;
-    /* size 先填占位，写完后回写实际值 */
-    sec[1].offset = 0; sec[2].offset = 0; /* 后面根据实际大小算 */
+    /* section 内头起始偏移 = header + 目录表 */
+    for (int i = 0; i < 3; i++) sec[i].offset = 0;
 
-    /* 写 header（v2：bbox 从 manifest 读） */
+    /* 写 header（v3：bbox 从 manifest 读 + CRC32） */
     uint8_t hdr[NM_HEADER_SIZE];
     memset(hdr, 0, sizeof(hdr));
     uint32_t magic = NM_MAGIC;
@@ -289,114 +344,150 @@ int main(int argc, char **argv)
     } else {
         printf("WARN: 无法解析 manifest bbox_e7，bbox 留空\n");
     }
-    fwrite(hdr, 1, sizeof(hdr), f);
+    /* CRC32：crc 字段（28..32）置 0 后对整个 header 计算 */
+    uint32_t crc = nm_crc32(hdr, NM_HEADER_SIZE);
+    memcpy(hdr + 28, &crc, 4);
+    if (wbuf(f, hdr, sizeof(hdr)) != 0) goto write_fail;
 
-    /* 写目录表（size 先 0，写完回写） */
-    for (int i = 0; i < 3; i++) fwrite(&sec[i], NM_SECTION_HDR, 1, f);
+    /* 写目录表（offset/size 先 0，写完回写） */
+    for (int i = 0; i < 3; i++) {
+        if (wbuf(f, &sec[i], NM_SECTION_HDR) != 0) goto write_fail;
+    }
 
-    /* 逐 section 写文件 */
+    /* 逐 section 写（单遍：数据边写边收集 TOC，写完统一回写） */
     for (int s = 0; s < 3; s++) {
         const char *want = sec[s].name;
 
-        /* section 头：文件数 */
         uint32_t nfiles = 0;
         for (size_t i = 0; i < fl.n; i++)
             if (strcmp(section_of(fl.paths[i]), want) == 0) nfiles++;
-        fwrite(&nfiles, 4, 1, f);
 
-        /* 每个文件占 8 字节：path_off(4) + size(4) —— 占位，统一回写 */
-        uint32_t toc_base = (uint32_t)ftell(f);
-        for (uint32_t i = 0; i < nfiles; i++) fwrite("\0\0\0\0\0\0\0\0", 1, 8, f);
+        NmTocEnt *ent = calloc(nfiles ? nfiles : 1, sizeof(NmTocEnt));
+        if (!ent) { fprintf(stderr, "ERROR: OOM\n"); goto write_fail; }
+
+        /* 目录表 offset = 段内头（nfiles）位置，size 含内部头 */
+        long sec_off = ftell(f);
+
+        /* 文件名池 path_off 预分配（与数据顺序一致） */
+        uint32_t name_off = 0, idx = 0;
+        for (size_t i = 0; i < fl.n; i++) {
+            if (strcmp(section_of(fl.paths[i]), want) != 0) continue;
+            ent[idx].path_off = name_off;
+            name_off += (uint32_t)strlen(fl.paths[i]) + 1;
+            idx++;
+        }
+
+        /* nfiles + TOC 占位 */
+        if (wbuf(f, &nfiles, 4) != 0) goto write_fail;
+        long toc_base = ftell(f);
+        for (uint32_t i = 0; i < nfiles; i++) {
+            uint8_t z[12] = {0};
+            if (wbuf(f, z, NM_TOC_ENT) != 0) goto write_fail;
+        }
 
         /* 写文件名池 */
-        uint32_t name_pool_start = (uint32_t)ftell(f);
         for (size_t i = 0; i < fl.n; i++) {
             if (strcmp(section_of(fl.paths[i]), want) != 0) continue;
             uint32_t rel_len = (uint32_t)strlen(fl.paths[i]) + 1;
-            fwrite(fl.paths[i], 1, rel_len, f);
+            if (wbuf(f, fl.paths[i], rel_len) != 0) goto write_fail;
         }
         while ((ftell(f) & 3) != 0) fputc(0, f);
 
-        /* 写数据 + 收集每个文件的实际写入大小 */
-        uint32_t data_start = (uint32_t)ftell(f);
-        uint32_t total_written = 0;
-        uint32_t total_raw = 0;
-        uint32_t idx = 0;
-        /* v3：routing 段也 zstd 压缩（实测 202MB→51MB，解压 530MB/s，一次性加载可忽略） */
-        int compress = 1;   /* 所有段都压缩 */
+        /* 数据单遍：压缩或原文，TOC 条目现场记录 */
+        uint32_t total_written = 0, total_raw = 0;
+        uint32_t n_raw = 0, n_zstd = 0;
+        idx = 0;
         for (size_t i = 0; i < fl.n; i++) {
             if (strcmp(section_of(fl.paths[i]), want) != 0) continue;
             char full[4096];
             snprintf(full, sizeof(full), "%s/%s", in, fl.paths[i]);
             uint32_t raw_sz = 0;
             uint8_t *raw = slurp(full, &raw_sz);
-            if (!raw) { idx++; continue; }
+            if (!raw) {
+                fprintf(stderr, "ERROR: 读文件失败 %s\n", full);
+                goto write_fail;
+            }
+            ent[idx].raw_sz = raw_sz;
             total_raw += raw_sz;
-            if (compress && raw_sz > 0) {
+
+            /* 空文件：不占数据区，zstd_sz=0（v2 起的约定，读取端按空处理） */
+            if (raw_sz == 0) {
+                ent[idx].zstd_sz = 0;
+                idx++;
+                continue;
+            }
+
+            int stored_raw = already_compressed(fl.paths[i]);
+            if (!stored_raw && raw_sz > 0) {
                 size_t dst_cap = ZSTD_compressBound(raw_sz);
                 uint8_t *cbuf = malloc(dst_cap);
                 if (cbuf) {
-                    size_t csz = ZSTD_compress(cbuf, dst_cap, raw, raw_sz, 19);
-                    if (!ZSTD_isError(csz)) {
-                        fwrite(cbuf, 1, csz, f);
+                    size_t csz = ZSTD_compress(cbuf, dst_cap, raw, raw_sz, level);
+                    if (!ZSTD_isError(csz) && csz < NM_RAW_FLAG) {
+                        if (wbuf(f, cbuf, csz) != 0) { free(cbuf); goto write_fail; }
+                        ent[idx].zstd_sz = (uint32_t)csz;
                         total_written += (uint32_t)csz;
+                        n_zstd++;
                         free(cbuf);
                         free(raw);
                         idx++;
                         continue;
                     }
                     free(cbuf);
+                    /* 压缩失败退回原文，TOC 用 RAW_FLAG 明确标记（v2 靠读取端猜） */
                 }
-                /* 压缩失败，退回原始 */
             }
-            fwrite(raw, 1, raw_sz, f);
+            if (wbuf(f, raw, raw_sz) != 0) { free(raw); goto write_fail; }
+            ent[idx].zstd_sz = NM_RAW_FLAG;
             total_written += raw_sz;
+            n_raw++;
             free(raw);
             idx++;
+            if (over_4g(f, want)) goto write_fail;
         }
         while ((ftell(f) & 3) != 0) fputc(0, f);
 
-        /* 回写 toc：path_off 相对 name_pool_start，size 是文件原始大小 */
-        fseek(f, toc_base, SEEK_SET);
-        uint32_t name_off = 0;
-        idx = 0;
-        for (size_t i = 0; i < fl.n; i++) {
-            if (strcmp(section_of(fl.paths[i]), want) != 0) continue;
-            uint32_t rel_len = (uint32_t)strlen(fl.paths[i]) + 1;
-            uint32_t path_off = name_off;
-            /* size：从 slurp 结果重新读一次太麻烦，直接读 manifest 大小或重新 fseek */
-            /* 简化：用 stat 拿 size（虽然 Windows stat 对 tile 文件错，但 routing 段文件没问题） */
-            char full[4096];
-            snprintf(full, sizeof(full), "%s/%s", in, fl.paths[i]);
-            uint32_t fsz = 0;
-            uint8_t *tmp = slurp(full, &fsz);
-            if (tmp) free(tmp);
-            fwrite(&path_off, 4, 1, f);
-            fwrite(&fsz, 4, 1, f);
-            name_off += rel_len;
-            idx++;
+        /* 回写 TOC：path_off + raw_sz + zstd_sz */
+        if (fseek(f, toc_base, SEEK_SET) != 0) goto write_fail;
+        for (uint32_t i = 0; i < nfiles; i++) {
+            if (wbuf(f, &ent[i], NM_TOC_ENT) != 0) goto write_fail;
         }
-        fseek(f, 0, SEEK_END);
+        if (fseek(f, 0, SEEK_END) != 0) goto write_fail;
 
-        /* 回写 section 目录表的 offset + size */
-        uint32_t end = (uint32_t)ftell(f);
-        sec[s].offset = data_start;
-        sec[s].size   = end - data_start;
-        fseek(f, NM_HEADER_SIZE + s * NM_SECTION_HDR, SEEK_SET);
-        fwrite(&sec[s].offset, 4, 1, f);
-        fwrite(&sec[s].size,   4, 1, f);
-        fseek(f, 0, SEEK_END);
+        /* 回写 section 目录表：offset=段内头，size 含内部头（读取端直接定位）。
+         * ★ 条目布局 name[24]+offset+size：必须写 +24/+28 —— v2 曾写到 +0/+4，
+         *   把 section 名覆盖成数字（这就是 v2 读取端"目录表不可信，只能顺序猜"
+         *   的根因，2026-12-07 排缺陷时揪出）。 */
+        long end = ftell(f);
+        sec[s].offset = (uint32_t)sec_off;
+        sec[s].size   = (uint32_t)(end - sec_off);
+        if (fseek(f, NM_HEADER_SIZE + s * NM_SECTION_HDR + 24, SEEK_SET) != 0) goto write_fail;
+        if (wbuf(f, &sec[s].offset, 4) != 0) goto write_fail;
+        if (wbuf(f, &sec[s].size,   4) != 0) goto write_fail;
+        if (fseek(f, 0, SEEK_END) != 0) goto write_fail;
 
-        if (compress && total_raw > 0)
-            printf("  [%s] %u 文件, 原始 %u → 压缩 %u (%.0f%%)\n",
+        if (total_raw > 0)
+            printf("  [%s] %u 文件, 原始 %u → 写出 %u (%.0f%%)%s\n",
                    want, nfiles, total_raw, total_written,
-                   100.0 * total_written / total_raw);
+                   100.0 * total_written / total_raw,
+                   n_raw ? "（含原文存储）" : "");
         else
-            printf("  [%s] %u 文件, %u 字节\n", want, nfiles, total_written);
+            printf("  [%s] 0 文件\n", want);
+        free(ent);
     }
 
-    fclose(f);
+    if (fflush(f) != 0 || fclose(f) != 0) {
+        fprintf(stderr, "ERROR: 写盘失败 %s\n", out);
+        remove(out);   /* 半截产物不如没有 */
+        return 1;
+    }
     printf("输出: %s\n", out);
     printf("DONE\n");
     return 0;
+
+write_fail:
+    fprintf(stderr, "ERROR: 写文件失败，删除半截产物\n");
+    fclose(f);
+    remove(out);
+    return 1;
 }

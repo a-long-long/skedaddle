@@ -782,6 +782,11 @@ oom:
  *   zstd 压缩率自然提升（相邻坐标字节相似性高）。
  *   生成 old→new 映射表，edges/restrictions/edgelist 写出时全部重映射节点下标。 */
 
+/* Morton 重排整块按需编译：实测负收益默认关闭（2026-12-06 蒙古/澳门数据），
+ * 关闭时这四个 static 不编译——否则零警告门禁会拦（defined-but-not-used）。
+ * 重启用：编译时 -DSKEDADDLE_ENABLE_MORTON 并放开下方调用点。 */
+#ifdef SKEDADDLE_ENABLE_MORTON
+
 /* 32bit 整数位交织成 64bit Morton 码 */
 static uint64_t morton_interleave(uint32_t x, uint32_t y)
 {
@@ -884,6 +889,7 @@ static uint32_t *morton_reorder_nodes(Graph *g)
     free(entries);
     return old2new;   /* 调用端用它重映射 edges/restrictions/edgelist */
 }
+#endif /* SKEDADDLE_ENABLE_MORTON */
 
 static int write_nodes(Graph *g, const char *path, const char *src)
 {
@@ -1604,9 +1610,12 @@ int graph_build(const char *pbf_path, const char *out_dir, GraphBuildStats *st)
     /* ★ Morton 重排：节点按空间 Z-order 排序。
      *   实测（澳门 17.8万节点 / 蒙古 944万节点）：Morton 排序后 nodes.bin
      *   反而大 3-10%（OSM way 顺序本身已保证局部相似性，Morton 打散后
-     *   zstd 压缩率下降）。默认关闭，保留函数备用。 */
-    /* g.old2new = morton_reorder_nodes(&g); */
+     *   zstd 压缩率下降）。默认关闭；重启用加 -DSKEDADDLE_ENABLE_MORTON。 */
+#ifdef SKEDADDLE_ENABLE_MORTON
+    g.old2new = morton_reorder_nodes(&g);
+#else
     g.old2new = NULL;
+#endif
 
     char path[4096];
     const char *src = strrchr(pbf_path, '/') ? strrchr(pbf_path, '/') + 1 : pbf_path;

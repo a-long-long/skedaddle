@@ -1350,3 +1350,23 @@ LF_NAME_ID 此前从未被消费。本次接进既有路名标注管线（line_e
 - `sk_gk_step_from_scale(mpp)` = `max(1000, sk_scale_dist(mpp))`；`drawGraticuleGK` 不再用 `span/6`，改由 `mpp`（view.lat/zoom）驱动 → 刻度恒等于比例尺读数（下限 1 公里）。细分刻度（step/5）仍沿用主网格步长。
 - `--ui-test` 换成 8 条新判据（153 项 QT-UI-OK）：比例尺 1km/500m/200m/2km 的读数与网格步长；负向注入去掉 1km 下限 ⇒ rc=1、500m/200m 两条 FAIL；`比例尺 2 公里 → 刻度 2 公里` 同时堵死退回 `span/6` 旧写法。
 - 截图核对：z13 比例尺「1.0 公里」+ 每格 1 公里（39440…39456 / 4413…4423）；z14「500 米」、z15「200 米」时也仍是 1 公里方格，纵(北)坐标标签在左缘、东向标签在顶缘均成对出现。
+
+## 二十三、2026-12-07 .nm 对照 OBF 排缺陷（v3 格式）+ 合并代码修复
+
+拉取远端 46 个提交（.nm 打包接入系列）后，对照 OBF（OsmAnd 二进制：每段有长度/版本强校验、损坏在打开时报错）逐项排查 .nm 实现，发现并修复：
+
+**格式级（v2 → v3）**
+- ★ 打包器目录表回写 bug：offset/size 写到了条目 +0/+4（应为 +24/+28），把 section 名覆盖成数字——v2 注释「目录表不可信，只能顺序猜」的根因。v3 修复后读取端按名定位三段，不再顺序猜。
+- TOC 补第三字段 zstd_sz（12B）：0=空文件，0xFFFFFFFF=原文存储，其它=zstd 帧大小。读取端不再扫描帧头猜边界（打开 disp 段从全段扫描降为 O(文件数)）；损坏数据不再被「解压失败当原文复制」静默吞掉——v3 解压失败/长度不符一律报错。
+- header 加 CRC32（计算时字段置 0），打开即校验；bbox 顺带写正（w,e,s,n）。
+**行为级**
+- 空文件（0 字节）写 RAW_FLAG 但不写数据 → 读取端必报越界：v3 改为 zstd_sz=0。
+- RAW_FLAG 先解释后查边界（0xFFFFFFFF 当大小比必越界），两处（routing/contour 全解压、disp TOC）。
+- 不再二次 slurp 全部文件（v2 为拿 size 把几 GB 重读一遍）；压缩级别 19→9（差 <2%，快一个数量级），--level 可调；.gz/.zst/.xz 不再二次压缩；ftell 超 4GB 明确报错（uint32 偏移格式上限）；fwrite 失败删半截产物。
+- nm_close Windows 释放 mmap（sk_munmap 平台层本就有，此前 Windows 分支直接不调 = 反复开图泄句柄）；strncpy 截断不保证 NUL → safe_name；path_off/offset 全面越界防护。
+**合并代码顺手修复**
+- namepool.h 漏 <stddef.h>（size_t）→ 全链编译错误；pbfmap.c 未用变量；graph_build.c morton 四个 static 未用警告 → SKEDADDLE_ENABLE_MORTON 条件编译（默认关，与实测负收益一致）；workbench_window.cpp Qt::SkipEmptyParts 在 Qt5 编不过 → 版本宏兼容。
+**验收**
+- round-trip：自造样本（空文件/gz/contour/tile）7/7、beijing 真数据（313MB，level3 打包 21.5s→110MB）71/71 逐字节一致，NM-VERIFY-OK；v2 旧产物兼容路径同绿。
+- 全栈 mapset_nm_test 过 beijing_v3.nm：显示 tile/路名池/吸附候选正常。
+- regress 新增 nm_pack_roundtrip 用例（level=1 秒级，无数据机器 SKIP）；全量零警告。

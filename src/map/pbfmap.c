@@ -189,7 +189,6 @@ int pbfmap_decode_ex(const char *pbf_path, const NMBinFile *nodes_index,
     } else {
         /* 兼容旧版：从 nodes.bin 内嵌读（已废弃，但保留以防旧缓存） */
         for (uint64_t i = 0; i < n_nodes; i++) {
-            const uint8_t *nr = nodes_index->data + i * SK_NODE_BYTES;
             /* 旧版 NF_OSM_ID 偏移 16，新版已无此字段——这里只做防御性跳过 */
             node_ids[i] = -1;
         }

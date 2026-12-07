@@ -366,7 +366,12 @@ QString WorkbenchWindow::readBboxFromManifest(const QString &provDir)
 
     for (const QString &ln : lines) {
         if (!ln.startsWith("bbox_e7")) continue;
+        /* Qt6 是 Qt::SkipEmptyParts，Qt5 只有 QString::SkipEmptyParts（本机 Qt5 实测） */
+#if QT_VERSION >= QT_VERSION_CHECK(6, 0, 0)
         const auto parts = ln.simplified().split(' ', Qt::SkipEmptyParts);
+#else
+        const auto parts = ln.simplified().split(' ', QString::SkipEmptyParts);
+#endif
         /* 期望：["bbox_e7", "lat_min_e7", "lon_min_e7", "lat_max_e7", "lon_max_e7"] */
         if (parts.size() < 5) return QString();
         bool ok1, ok2, ok3, ok4;

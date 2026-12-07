@@ -2,6 +2,7 @@
 #define SKEDADDLE_NAMEPOOL_H
 
 #include <stdint.h>
+#include <stddef.h>   /* size_t——2d 接口 name_pool_open_mem 用（合并时漏带，全链编译报错） */
 
 /* 路名池（names.bin 的解析结果）。每省目录一份，name_id 只在本省内
  * 有意义，所以随 MapSrc 走。

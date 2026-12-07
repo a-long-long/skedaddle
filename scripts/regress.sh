@@ -278,6 +278,17 @@ fi
 run skedaddle_plat_selftest     "ASSERT-OK" "$BUILD/skedaddle_plat_selftest"
 run plat_selftest_neg "ASSERT-OK" "$BUILD/skedaddle_plat_selftest" --negative
 
+# ---- .nm 单文件打包 v3：打包 → 逐字节 round-trip（2026-12-07 排缺陷）----
+# 门禁三条缺一不可：打包成功、routing/contour 全量 + disp 抽样与源目录逐字节一致、
+# nodes.bin 可按名找到。用 level=1 让用例秒级跑完（压缩率不是本用例的目标）。
+# 无 beijing 数据的机器（Windows 副机路径不同）跳过，不算失败。
+if [ -d "$GRAPH/beijing" ]; then
+    run nm_pack_roundtrip "NM-VERIFY-OK" bash -c \
+"\"$BUILD/skedaddle_nm_pack\" --in=\"$GRAPH/beijing\" --out=\"$SHOTS/beijing_v3.nm\" --level=1 >/dev/null && \"$BUILD/skedaddle_nm_read_test\" \"$SHOTS/beijing_v3.nm\" --verify=\"$GRAPH/beijing\""
+else
+    printf '%-28s SKIP（无 %s/beijing 数据）\n' "nm_pack_roundtrip" "$GRAPH"
+fi
+
 # ---- 设置持久化（完整设置系统）----
 run skedaddle_settings_selftest "SETTINGS-OK" "$BUILD/skedaddle_settings_selftest"
 
