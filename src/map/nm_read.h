@@ -101,6 +101,11 @@ const NmFile *nm_address_find(const NmMap *m, const char *name);
 int  nm_wrap_to_nmbin(NmFile *nf, uint32_t kind, uint32_t rec_size,
                        NMBinFile *out);
 
+/* 4：按需加载版——tmp_dir 非 NULL 时 payload 写临时文件并 mmap，
+ * OS 自动换页。tmp_dir=NULL 退回老 malloc 行为。 */
+int  nm_wrap_to_nmbin_mmap(NmFile *nf, uint32_t kind, uint32_t rec_size,
+                            const char *tmp_dir, NMBinFile *out);
+
 /* 2b：从 disp 段按需解压一个 tile 文件并包装成 NMBinFile。
  * name: 如 "t_123_456.areas" / "disp.idx"
  * 解压后 buffer 含完整 NAVMBIN header，本函数解析 header + 跳过 512B 元数据区，

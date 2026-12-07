@@ -417,6 +417,16 @@ void nm_close(NmMap *m)
 int nm_wrap_to_nmbin(NmFile *nf, uint32_t kind, uint32_t rec_size,
                      NMBinFile *out)
 {
+    return nm_wrap_to_nmbin_mmap(nf, kind, rec_size, NULL, out);
+}
+
+/* 4：routing 段按需加载——解压后的 payload 写临时文件再 mmap。
+ * tmp_dir 非 NULL 时：payload 写 <tmp_dir>/nm_<name>.payload 并 mmap，
+ * OS 自动换页 = 按需加载，路由引擎代码零改动（mapped=1 路径）。
+ * tmp_dir 为 NULL 时：退回 malloc copy（老行为）。 */
+int nm_wrap_to_nmbin_mmap(NmFile *nf, uint32_t kind, uint32_t rec_size,
+                           const char *tmp_dir, NMBinFile *out)
+{
     if (!nf || !nf->data || !out) return -1;
     memset(out, 0, sizeof(*out));
 
@@ -454,18 +464,47 @@ int nm_wrap_to_nmbin(NmFile *nf, uint32_t kind, uint32_t rec_size,
     h.flags         = rd_u32(buf + 32);
     h.payload_bytes = (uint64_t)rd_u32(buf + 36) | ((uint64_t)rd_u32(buf + 40) << 32);
 
-    /* min_meta = 128 + 24 * NMBIN_MAX_FIELDS(16) = 512（不是 n_fields！）
-     * binfmt.c nmbin_open 用的是 min_meta = NMBIN_HDR_BYTES + NMBIN_FIELD_BYTES * NMBIN_MAX_FIELDS */
+    /* min_meta = 128 + 24 * NMBIN_MAX_FIELDS(16) = 512（不是 n_fields！） */
     size_t min_meta = 128 + 24 * 16;
     if (buf_len < min_meta) return -1;
-
-    /* copy 记录区到新 malloc（nmbin_close 会 free 它） */
     size_t payload_len = buf_len - min_meta;
+
+    /* ★ 按需加载路径：payload 写临时文件 + mmap（OS 自动换页） */
+    if (tmp_dir && payload_len > 0) {
+        char tmppath[4096];
+        snprintf(tmppath, sizeof(tmppath), "%s/nm_%s.payload",
+                 tmp_dir, nf->name);
+        FILE *tf = fopen(tmppath, "wb");
+        if (tf) {
+            fwrite(buf + min_meta, 1, payload_len, tf);
+            fclose(tf);
+            size_t mlen = 0;
+            void *p = sk_mmap_file(tmppath, &mlen);
+            if (p && mlen == payload_len) {
+                out->hdr = h;
+                out->data      = (uint8_t *)p;
+                out->data_len  = mlen;
+                out->mapped_len = mlen;
+                out->mmap_base = p;
+                out->mapped    = 1;
+                /* 临时文件留给 OS 清理（下次重启删 /tmp）。
+                 * mapped=1 时 nmbin_close 只 munmap，不 free data。 */
+                free(nf->data);
+                nf->data = NULL;
+                nf->size = 0;
+                return 0;
+            }
+            /* mmap 失败——退回 malloc copy */
+            if (p) sk_munmap(p, mlen);
+            remove(tmppath);
+        }
+    }
+
+    /* malloc copy（老行为 / mmap 失败兜底） */
     uint8_t *payload = malloc(payload_len ? payload_len : 1);
     if (!payload) return -1;
     memcpy(payload, buf + min_meta, payload_len);
 
-    /* 填充 NMBinFile：复用 header 的 kind/rec_size/rec_count */
     out->hdr = h;
     out->data      = payload;
     out->data_len  = payload_len;

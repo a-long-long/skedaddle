@@ -503,9 +503,18 @@ static int src_open_from_nm(MapSrc *s, const char *nm_path)
         nm_close(nm); free(nm);
         return -1;
     }
-    /* 所有权转移：NmFile.data → NMBinFile.data（mapped=0，nmbin_close 会 free） */
-    nm_wrap_to_nmbin((NmFile *)nodes, NMBIN_KIND_NODES, SK_NODE_BYTES, &s->nodes);
-    nm_wrap_to_nmbin((NmFile *)edges, NMBIN_KIND_EDGES, SK_EDGE_BYTES, &s->edges);
+    /* 所有权转移：NmFile.data → NMBinFile。
+     * ★ 按需加载：nodes/edges 是最大的两个文件（beijing 121+51MB），
+     *   写临时文件 + mmap 让 OS 自动换页，不常驻物理内存。
+     *   其余小文件（restrictions/lanes/contour）走 malloc copy。 */
+    const char *tmpdir = getenv("SKEDADDLE_TMPDIR");
+    if (!tmpdir) tmpdir = getenv("TEMP");       /* Windows */
+    if (!tmpdir) tmpdir = getenv("TMPDIR");     /* Linux */
+    if (!tmpdir) tmpdir = "/tmp";               /* 兜底 */
+    nm_wrap_to_nmbin_mmap((NmFile *)nodes, NMBIN_KIND_NODES, SK_NODE_BYTES,
+                           tmpdir, &s->nodes);
+    nm_wrap_to_nmbin_mmap((NmFile *)edges, NMBIN_KIND_EDGES, SK_EDGE_BYTES,
+                           tmpdir, &s->edges);
 
     s->has_restr = 0;
     if (restrictions && restrictions->data) {
