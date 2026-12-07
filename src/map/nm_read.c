@@ -88,10 +88,13 @@ static int v3_parse_toc(const uint8_t *sec, uint32_t sec_sz, uint32_t nfiles,
 }
 
 /* v3：把一个段的所有文件解压成 NmFile 数组（routing / contour 共用）。
- * 显式使用 TOC 的 raw_sz / zstd_sz，不再猜帧边界；损坏即报错，不再静默。 */
+ * 显式使用 TOC 的 raw_sz / zstd_sz，不再猜帧边界；损坏即报错，不再静默。
+ * tmp_dir 非 NULL 且 raw_sz > threshold 时：大文件直接流式解压到临时文件 + mmap，
+ * 避免 malloc 全量解压 buffer（beijing nodes 121MB → 0MB malloc）。 */
 static int v3_load_mem_section(const uint8_t *base, size_t flen,
                                const NmDirEnt *de,
                                NmFile **out_arr, int *out_n,
+                               const char *tmp_dir, uint32_t mmap_threshold,
                                char *err, size_t err_sz)
 {
     if ((size_t)de->offset + de->size > flen) {
@@ -148,6 +151,50 @@ static int v3_load_mem_section(const uint8_t *base, size_t flen,
                                   de->name, arr[i].name);
                 return -1;
             }
+            /* ★ 大文件流式解压：ZSTD_DStream 边解压边写临时文件 + mmap，
+             *   峰值只占一块 64KB buffer，不是 raw_sz 全量 */
+            if (tmp_dir && raw_sz > mmap_threshold) {
+                char tmppath[4096];
+                snprintf(tmppath, sizeof(tmppath), "%s/nm_%s.payload",
+                         tmp_dir, arr[i].name);
+                FILE *tf = fopen(tmppath, "wb");
+                if (tf) {
+                    ZSTD_DStream *zds = ZSTD_createDStream();
+                    ZSTD_initDStream(zds);
+                    ZSTD_inBuffer  in  = { dp, zstd_sz, 0 };
+                    uint8_t chunk[64 * 1024];
+                    size_t total_out = 0;
+                    int ok = 1;
+                    while (in.pos < in.size) {
+                        ZSTD_outBuffer outb = { chunk, sizeof(chunk), 0 };
+                        size_t r = ZSTD_decompressStream(zds, &outb, &in);
+                        if (ZSTD_isError(r)) { ok = 0; break; }
+                        if (outb.pos > 0) {
+                            fwrite(chunk, 1, outb.pos, tf);
+                            total_out += outb.pos;
+                        }
+                        if (r == 0) break;   /* 帧结束 */
+                    }
+                    ZSTD_freeDStream(zds);
+                    fclose(tf);
+                    if (ok && total_out == raw_sz) {
+                        size_t mlen = 0;
+                        void *p = sk_mmap_file(tmppath, &mlen);
+                        if (p && mlen == raw_sz) {
+                            arr[i].data       = (uint8_t *)p;
+                            arr[i].size       = raw_sz;
+                            arr[i].mapped     = 1;
+                            arr[i].mmap_base  = p;
+                            arr[i].mapped_len = mlen;
+                            dp += stored;
+                            continue;
+                        }
+                        if (p) sk_munmap(p, mlen);
+                    }
+                    remove(tmppath);
+                }
+            }
+            /* 老路径：malloc 全量解压（小文件 / mmap 失败兜底） */
             uint8_t *buf = malloc(raw_sz);
             if (!buf) return -1;
             size_t got = ZSTD_decompress(buf, raw_sz, dp, zstd_sz);
@@ -167,6 +214,7 @@ static int v3_load_mem_section(const uint8_t *base, size_t flen,
 
 /* v3 主路径 */
 static int nm_open_v3(uint8_t *base, size_t flen, NmMap *out,
+                      const char *tmp_dir, uint32_t mmap_threshold,
                       char *err, size_t err_sz)
 {
     /* header CRC（OBF 式打开即校验；损坏文件在门口报错） */
@@ -190,17 +238,17 @@ static int nm_open_v3(uint8_t *base, size_t flen, NmMap *out,
     int has_addr    = (dir_find(base, flen, nsec, "address", &da) == 0);
 
     if (v3_load_mem_section(base, flen, &dr, &out->routing, &out->n_routing,
-                            err, err_sz) != 0)
+                            tmp_dir, mmap_threshold, err, err_sz) != 0)
         return -1;
     if (has_contour &&
         v3_load_mem_section(base, flen, &dc, &out->contour, &out->n_contour,
-                            err, err_sz) != 0)
+                            tmp_dir, mmap_threshold, err, err_sz) != 0)
         return -1;
     /* address 段（可选）：与 routing 同为"打开即全解压"——一个省的子库
      * 就几 MB，预解压换"加载后零 mmap 读"，合并端直接拿内存 buffer。 */
     if (has_addr &&
         v3_load_mem_section(base, flen, &da, &out->address, &out->n_address,
-                            err, err_sz) != 0)
+                            tmp_dir, mmap_threshold, err, err_sz) != 0)
         return -1;
 
     /* disp 段：只建 TOC，不解压（O(文件数)，不再全段扫描帧头） */
@@ -299,7 +347,15 @@ int nm_open(const char *path, NmMap *out, char *err, size_t err_sz)
     out->bbox_s = rd_i32(base + 20);
     out->bbox_n = rd_i32(base + 24);
 
-    int rc = nm_open_v3(base, flen, out, err, err_sz);
+    /* 自动检测临时目录（大文件流式解压 mmap 用） */
+    const char *tmpdir = getenv("SKEDADDLE_TMPDIR");
+    if (!tmpdir) tmpdir = getenv("TEMP");
+    if (!tmpdir) tmpdir = getenv("TMPDIR");
+    if (!tmpdir) tmpdir = "/tmp";
+    /* 默认阈值：1MB 以上走 mmap 路径 */
+    uint32_t threshold = 1u * 1024 * 1024;
+
+    int rc = nm_open_v3(base, flen, out, tmpdir, threshold, err, err_sz);
     if (rc != 0) nm_close(out);
     return rc;
 }
@@ -370,24 +426,27 @@ int nm_disp_decompress(const NmMap *m, const char *name,
 void nm_close(NmMap *m)
 {
     if (!m) return;
-    if (m->routing) {
-        for (int i = 0; i < m->n_routing; i++)
-            free(m->routing[i].data);
-        free(m->routing);
-        m->routing = NULL;
-    }
-    if (m->contour) {
-        for (int i = 0; i < m->n_contour; i++)
-            free(m->contour[i].data);
-        free(m->contour);
-        m->contour = NULL;
-    }
-    if (m->address) {
-        for (int i = 0; i < m->n_address; i++)
-            free(m->address[i].data);
-        free(m->address);
-        m->address = NULL;
-    }
+    /* 辅助：释放一组 NmFile（区分 malloc / mmap） */
+    #define NM_FREE_FILES(arr, n) do {                          \
+        if (arr) {                                              \
+            for (int i = 0; i < (n); i++) {                     \
+                if (arr[i].mapped && arr[i].mmap_base)          \
+                    sk_munmap(arr[i].mmap_base, arr[i].mapped_len); \
+                else if (arr[i].data)                           \
+                    free(arr[i].data);                          \
+            }                                                   \
+            free(arr);                                          \
+        }                                                       \
+    } while (0)
+
+    NM_FREE_FILES(m->routing, m->n_routing);
+    m->routing = NULL;
+    NM_FREE_FILES(m->contour, m->n_contour);
+    m->contour = NULL;
+    NM_FREE_FILES(m->address, m->n_address);
+    m->address = NULL;
+    #undef NM_FREE_FILES
+
     free(m->disp_toc);
     m->disp_toc = NULL;
     if (m->mmap) {
@@ -423,7 +482,10 @@ int nm_wrap_to_nmbin(NmFile *nf, uint32_t kind, uint32_t rec_size,
 /* 4：routing 段按需加载——解压后的 payload 写临时文件再 mmap。
  * tmp_dir 非 NULL 时：payload 写 <tmp_dir>/nm_<name>.payload 并 mmap，
  * OS 自动换页 = 按需加载，路由引擎代码零改动（mapped=1 路径）。
- * tmp_dir 为 NULL 时：退回 malloc copy（老行为）。 */
+ * tmp_dir 为 NULL 时：退回 malloc copy（老行为）。
+ *
+ * ★ 如果 nf 本身已经是 mmap（nm_open 大文件流式解压路径），
+ *   直接传递 mmap 基址，不再重复 copy。 */
 int nm_wrap_to_nmbin_mmap(NmFile *nf, uint32_t kind, uint32_t rec_size,
                            const char *tmp_dir, NMBinFile *out)
 {
@@ -446,9 +508,12 @@ int nm_wrap_to_nmbin_mmap(NmFile *nf, uint32_t kind, uint32_t rec_size,
         out->hdr.payload_bytes = buf_len;
         out->data      = (uint8_t *)buf;   /* 去掉 const */
         out->data_len  = buf_len;
-        out->mapped    = 0;
-        nf->data = NULL;
-        nf->size = 0;
+        out->mapped    = nf->mapped;
+        if (nf->mapped) {
+            out->mmap_base  = nf->mmap_base;
+            out->mapped_len = nf->mapped_len;
+            nf->data = NULL;   /* 所有权转移 */
+        }
         return 0;
     }
 
@@ -469,7 +534,19 @@ int nm_wrap_to_nmbin_mmap(NmFile *nf, uint32_t kind, uint32_t rec_size,
     if (buf_len < min_meta) return -1;
     size_t payload_len = buf_len - min_meta;
 
-    /* ★ 按需加载路径：payload 写临时文件 + mmap（OS 自动换页） */
+    /* ★ nf 已是 mmap（nm_open 流式解压路径）：直接传递 mmap，零 copy */
+    if (nf->mapped) {
+        out->hdr        = h;
+        out->data       = (uint8_t *)buf + min_meta;
+        out->data_len   = payload_len;
+        out->mapped     = 1;
+        out->mmap_base  = nf->mmap_base;
+        out->mapped_len = nf->mapped_len;
+        nf->data = NULL;   /* 所有权转移给 NMBinFile */
+        return 0;
+    }
+
+    /* ★ 按需加载路径：malloc copy 的 nf——payload 写临时文件 + mmap */
     if (tmp_dir && payload_len > 0) {
         char tmppath[4096];
         snprintf(tmppath, sizeof(tmppath), "%s/nm_%s.payload",
@@ -487,14 +564,11 @@ int nm_wrap_to_nmbin_mmap(NmFile *nf, uint32_t kind, uint32_t rec_size,
                 out->mapped_len = mlen;
                 out->mmap_base = p;
                 out->mapped    = 1;
-                /* 临时文件留给 OS 清理（下次重启删 /tmp）。
-                 * mapped=1 时 nmbin_close 只 munmap，不 free data。 */
                 free(nf->data);
                 nf->data = NULL;
                 nf->size = 0;
                 return 0;
             }
-            /* mmap 失败——退回 malloc copy */
             if (p) sk_munmap(p, mlen);
             remove(tmppath);
         }

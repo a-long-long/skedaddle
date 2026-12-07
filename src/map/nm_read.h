@@ -32,8 +32,11 @@ extern "C" {
 /* 已解压的 section 文件（内存块，调用方负责 nm_close 释放） */
 typedef struct {
     char     name[64];     /* 文件名，如 "nodes.bin" */
-    uint8_t *data;         /* 解压后内存块（malloc） */
+    uint8_t *data;         /* 解压后内存块（malloc 或 mmap） */
     uint32_t size;         /* 解压后字节数 */
+    int      mapped;       /* 1=data 是 mmap（nm_close 时 munmap）；0=malloc */
+    void    *mmap_base;    /* mapped=1 时的 mmap 基址 */
+    size_t   mapped_len;   /* mapped=1 时的映射长度 */
 } NmFile;
 
 /* disp 段 TOC 条目（不预解压，按需 nm_disp_decompress()） */
