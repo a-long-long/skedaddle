@@ -125,6 +125,15 @@ typedef struct {
     int       job_done_prov;    /* 待发布结果属于哪个省 */
     int       job_ok;           /* 1 成功 / 0 失败 */
     PbfMap    job_result;       /* 解码产物（malloc 缓冲），发布时移交 src */
+
+    /* ---- 内嵌地名库（.nm 第 4 段 address，2026-12-07）----
+     * 各省 .nm 的 address 段是一份同 schema 的 sqlite 子库（place/gram/alarm，
+     * id 全局唯一）。懒合并成一份全国镜像（sqlite3_serialize 的文件字节），
+     * 调用方 mapset_addr_open_image() 各自 deserialize 出独立连接（标注 +
+     * 搜索各一条，与 sidecar 双连接约定一致）。NULL = 无 .nm 或无 address 段
+     * （回落 sidecar products/places_auto.db）。归 mapset_free 释放。 */
+    uint8_t  *addr_img;
+    uint32_t  addr_img_len;
 } MapSet;
 
 /* graph_dir 可以是单个省目录（含 nodes.bin），也可以是父目录
@@ -196,6 +205,19 @@ void mapset_totals(const MapSet *ms, uint64_t *nodes, uint64_t *edges);
  * （该省没有 lanes.bin，或这条边本来就没打 turn:lanes）。字符串属于该省
  * 的池，生命周期同 MapSrc（省份被卸载后失效）。 */
 const char *mapset_edge_lanes(const MapSet *ms, int prov, uint32_t edge);
+
+/* ---------------------------------------------------------------------------
+ * 内嵌地名库（.nm 第 4 段 address）
+ *
+ * mapset_addr_image：懒合并全部已加载省的 address 子库 → 全国镜像
+ *   （完整 sqlite 文件字节，malloc，归 MapSet 持有）。无 address 段返回 NULL。
+ *   合并规则：schema 一致 + id 全局唯一 ⇒ INSERT OR IGNORE，省界边际重叠
+ *   的重复行天然去重。
+ * mapset_addr_open_image：镜像 → 一条只读连接（sqlite3_deserialize）。
+ *   调用方 sqlite3_close。sqlite < 3.36 返回 NULL（调用方回落 sidecar）。
+ * ------------------------------------------------------------------------- */
+const uint8_t *mapset_addr_image(MapSet *ms, uint32_t *out_len);
+void          *mapset_addr_open_image(const uint8_t *img, uint32_t len);
 
 /* 该坐标属于哪个省（用于显示）。被完全包含的小省优先：北京 ⊂ 河北，
    路由实际走的是 hebei 那份数据，但显示在北京市内就该说 beijing。

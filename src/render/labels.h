@@ -64,6 +64,9 @@ int label_cache_query_alarms(LabelCache *lc,
                              double along_m, LabelAlarm *out, int cap);
 
 int  label_cache_init(LabelCache *lc, const char *db_path);
+/* 从内存镜像打开（.nm 第 4 段 address 的内嵌地名库，完整 sqlite 文件字节）。
+ * 失败返回 -1（镜像坏 / sqlite < 3.36），调用方回落 sidecar。 */
+int  label_cache_open_mem(LabelCache *lc, const uint8_t *img, uint32_t img_len);
 void label_cache_free(LabelCache *lc);
 /* show_poi / show_labels：show_poi 是 POI 总开关——关闭时设施类 POI（kind 11）
  * 的图标与名称都不画、不占避让格，SQL 也把 Top-N 名额让给行政地名；其余类别的

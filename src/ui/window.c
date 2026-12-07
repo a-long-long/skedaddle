@@ -211,14 +211,34 @@ int app_init(App *a, const char *graph_dir, int w, int h,
 
     const char *places = getenv("SKEDADDLE_PLACES");
     if (!places || !*places) places = "products/places_auto.db";
-    if (label_cache_init(&a->places, places) == 0) a->has_places = 1;
-    a->places.poi_source = a->poi_source;   /* 外部 POI 开关在 init 后接上 */
-    /* 搜索库：同一个文件，但**另开一个连接**——LabelCache 可能正拿着语句在
-       遍历，共用连接会互相踩游标（sqlite3 连接不是并发安全的）。
-       打开失败只提示，不致命（只是搜不了）。 */
-    a->sdb = search_open(places);
-    if (!a->sdb)
-        fprintf(stderr, "提示: 搜索库 %s 打不开，搜索不可用\n", places);
+    if (sk_file_exists(places)) {
+        if (label_cache_init(&a->places, places) == 0) a->has_places = 1;
+        /* 搜索库：同一个文件，但**另开一个连接**——LabelCache 可能正拿着语句在
+           遍历，共用连接会互相踩游标（sqlite3 连接不是并发安全的）。
+           打开失败只提示，不致命（只是搜不了）。 */
+        a->sdb = search_open(places);
+        if (!a->sdb)
+            fprintf(stderr, "提示: 搜索库 %s 打不开，搜索不可用\n", places);
+    } else {
+        /* sidecar 缺失 → 回落 .nm 第 4 段 address 的内嵌地名库（全国镜像）。
+         * .nm 分发自包含：只拷 <省>.nm + 主程序就能搜地名/标注/告警。 */
+        uint32_t emb_len = 0;
+        const uint8_t *emb = mapset_addr_image(&a->ms, &emb_len);
+        if (emb) {
+            int lrc = label_cache_open_mem(&a->places, emb, emb_len);
+            if (lrc == 0) a->has_places = 1;
+            a->places.poi_source = a->poi_source;
+            a->sdb = search_open_mem(emb, emb_len);
+            fprintf(stderr, "提示: 地名库 sidecar 缺失，改用 .nm 内嵌库（%u 字节，"
+                            "标注=%s 搜索=%s）\n", emb_len,
+                    lrc == 0 ? "开" : "关", a->sdb ? "开" : "关");
+        } else {
+            fprintf(stderr, "提示: 地名库 %s 缺失且 .nm 无内嵌库，无地名标注/搜索\n",
+                    places);
+        }
+        if (a->has_places)
+            a->places.poi_source = a->poi_source;
+    }
 
     /* ★ 新加的 POI 也要能直接搜到：标注层在 label_cache_init() 里已把外部
        CSV 整表载进 a->places.ext，这里原样转给搜索库的运行期补充索引，

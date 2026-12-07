@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sqlite3.h>
 
 #include "map/mapset.h"
 #include "route/route.h"
@@ -38,7 +39,54 @@ int main(int argc, char **argv)
     printf("全局 bbox: s=%d w=%d n=%d e=%d\n",
            ms.bbox[0], ms.bbox[1], ms.bbox[2], ms.bbox[3]);
 
+    /* address 段：内嵌地名库合并 + 真实 SQL 抽查（place/gram/alarm 都要能查）
+     * 打包端 nm_pack --places 抽子库、读取端合并镜像，两端任何一步坏了这里红。 */
+    {
+        uint32_t img_len = 0;
+        const uint8_t *img = mapset_addr_image(&ms, &img_len);
+        if (!img) {
+            printf("NM-ADDR-NONE（无 address 段：旧包或未带 --places）\n");
+        } else {
+            sqlite3 *db = (sqlite3 *)mapset_addr_open_image(img, img_len);
+            if (!db) {
+                fprintf(stderr, "✗ 内嵌地名库镜像开不了（sqlite 太老或镜像坏）\n");
+                mapset_free(&ms);
+                return 1;
+            }
+            long long np = -1, ng = -1, na = -1;
+            sqlite3_stmt *st;
+            const char *sql[3] = { "SELECT COUNT(*) FROM place",
+                                   "SELECT COUNT(*) FROM gram",
+                                   "SELECT COUNT(*) FROM alarm" };
+            long long *dst[3] = { &np, &ng, &na };
+            for (int i = 0; i < 3; i++) {
+                if (sqlite3_prepare_v2(db, sql[i], -1, &st, NULL) == SQLITE_OK &&
+                    sqlite3_step(st) == SQLITE_ROW)
+                    *dst[i] = sqlite3_column_int64(st, 0);
+                sqlite3_finalize(st);
+            }
+            /* gram ↔ place 联通性：随便取一条 gram 必须能 join 回 place */
+            int join_ok = 0;
+            if (sqlite3_prepare_v2(db,
+                    "SELECT COUNT(*) FROM gram g JOIN place p ON p.id=g.place_id",
+                    -1, &st, NULL) == SQLITE_OK &&
+                sqlite3_step(st) == SQLITE_ROW)
+                join_ok = sqlite3_column_int64(st, 0) > 0;
+            sqlite3_finalize(st);
+            sqlite3_close(db);
+            printf("内嵌地名库: place=%lld gram=%lld alarm=%lld gram_join=%d\n",
+                   np, ng, na, join_ok);
+            if (np <= 0 || ng <= 0 || !join_ok) {
+                fprintf(stderr, "✗ 内嵌地名库数据不完整\n");
+                mapset_free(&ms);
+                return 1;
+            }
+            printf("NM-ADDR-OK\n");
+        }
+    }
+
     /* 抽查第一个节点的坐标（验证 nodes.data 可用） */
+    uint32_t first_to = 0;   /* 首节点首条出边的目标：路由断言用真实可达邻居 */
     if (ms.n > 0 && ms.srcs[0].nodes.data) {
         const MapSrc *s = &ms.srcs[0];
         const uint8_t *nd = s->nodes.data;
@@ -53,6 +101,7 @@ int main(int argc, char **argv)
             const uint8_t *er = s->edges.data + eb * 18;
             uint32_t to = *(const uint32_t *)(er + 0);
             uint32_t dist = *(const uint32_t *)(er + 4);
+            first_to = to;
             printf("  首出边: to=%u dist_cm=%u\n", to, dist);
         }
         /* 抽查 tiles 网格参数 */
@@ -169,6 +218,7 @@ int main(int argc, char **argv)
                (unsigned long long)s->edgelist.hdr.rec_count,
                s->nm_rev_buf, s->nm_rev_buf_len);
     }
+    int route_fail = 0;
     {
         RouteOpts opts = { .bidir = 0 };
         Router *r = router_create(&ms, &opts);
@@ -186,22 +236,29 @@ int main(int argc, char **argv)
                 printf("[%u/%u %.0fm] ", B[i].prov, B[i].node, DB[i]);
             printf("\n");
 
-            /* 验证路由引擎：node0→node1484006（首节点出边 to）连通 */
+            /* 验证路由引擎：node0 → 首节点首出边邻居（真实一跳，必然可达）。
+             * 原硬编码 node1484006 会随数据漂移成不可达目标：plan 跑完一遍全图
+             * 松弛才返回 rc=-1，却因为没人断言 ok 而"绿着"。 */
             RouteResult rr;
             RNode from = { 0, 0 };
-            RNode to = { 0, 1484006 };
+            RNode to = { 0, first_to ? first_to : 1484006u };
             int prc = router_plan(r, from, to, &rr);
-            printf("路由引擎验证: plan(node0→node1484006) rc=%d ok=%d", prc, rr.ok);
+            printf("路由引擎验证: plan(node0→%u) rc=%d ok=%d", to.node, prc, rr.ok);
             if (rr.ok) printf("  %.1f 米 / %u 点", rr.total_m, rr.n);
             printf("\n");
+            if (prc != 0 || !rr.ok || rr.total_m <= 0) {
+                fprintf(stderr, "✗ 路由断言失败：首节点→首出边邻居应可达且距离>0\n");
+                route_fail = 1;
+            }
             route_result_free(&rr);
             router_destroy(r);
         } else {
-            printf("router_create 失败\n");
+            fprintf(stderr, "✗ router_create 失败\n");
+            route_fail = 1;
         }
     }
 
     mapset_free(&ms);
     printf("✓ mapset_free 完成\n");
-    return 0;
+    return route_fail ? 1 : 0;
 }

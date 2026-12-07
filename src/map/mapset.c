@@ -9,6 +9,8 @@
 #include "map/coordkey.h"
 #include "utils/geo.h"
 #include "utils/plat.h"
+#include "utils/sqlite_mem.h"
+#include <sqlite3.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -1099,6 +1101,36 @@ static int cmp_str(const void *a, const void *b)
     return strcmp(*(const char *const *)a, *(const char *const *)b);
 }
 
+/* 清单模式：读 nm_index.txt（nm_pack 每次打包后增量更新），逐条加载 .nm。
+ * 行格式：省名 \t 文件名 \t version \t w \t e \t s \t n \t size
+ * 返回成功加载数；文件缺了的条目跳过并警告（清单是打包机视角，磁盘可能
+ * 被人删了几个）。 */
+static int mapset_load_from_index(MapSet *ms, const char *graph_dir,
+                                  const char *idx_path)
+{
+    FILE *f = fopen(idx_path, "r");
+    if (!f) return 0;
+    char line[2048];
+    int ok = 0;
+    while (fgets(line, sizeof(line), f)) {
+        char name[256], file[256];
+        /* 清单是 nm_pack 写的制表符分隔；这里宽容起见按任意空白分列 */
+        if (sscanf(line, "%255[^\t] %255s", name, file) != 2) continue;
+        if (name[0] == '#') continue;
+        char p[4096];
+        if (sk_path_join(p, sizeof(p), graph_dir, file) != 0) continue;
+        if (!sk_file_exists(p)) {
+            fprintf(stderr, "图集: 清单里的 %s 不在磁盘（跳过）\n", p);
+            continue;
+        }
+        if (mapset_add_from_nm(ms, p, name) == 0) ok++;
+    }
+    fclose(f);
+    if (ok > 0)
+        printf("图集: 按清单加载 %d 个省（%s）\n", ok, idx_path);
+    return ok;
+}
+
 int mapset_load(MapSet *ms, const char *graph_dir)
 {
     memset(ms, 0, sizeof(*ms));
@@ -1126,6 +1158,24 @@ int mapset_load(MapSet *ms, const char *graph_dir)
         }
         detect_duplicates(ms);
         return 0;
+    }
+
+    /* 清单优先（nm_pack 每次打包后更新 nm_index.txt）：不扫目录试错，
+     * "哪些 .nm 该加载"变成显式清单。清单缺失 / 一条都加载不了 → 回落扫描。 */
+    char ip[4096];
+    if (sk_path_join(ip, sizeof(ip), graph_dir, "nm_index.txt") == 0 &&
+        sk_file_exists(ip)) {
+        if (mapset_load_from_index(ms, graph_dir, ip) > 0) {
+            detect_duplicates(ms);
+            printf("图集: 共 %d 个省（清单）\n", ms->n);
+            return 0;
+        }
+        fprintf(stderr, "图集: 清单存在但加载 0 省，回落目录扫描\n");
+        /* 复位：清零已挂的空壳 */
+        mapset_free(ms);
+        memset(ms, 0, sizeof(*ms));
+        ms->dmap_mtx = sk_mutex_create();
+        ms->job_prov = -1;
     }
 
     /* 单省目录：下面直接有 nodes.bin */
@@ -1639,8 +1689,160 @@ int mapset_free(MapSet *ms)
     for (int i = 0; i < ms->n; i++)
         src_close(&ms->srcs[i]);
     free(ms->srcs);
+    free(ms->addr_img);
     memset(ms, 0, sizeof(*ms));
     return 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* 内嵌地名库（.nm 第 4 段 address）                                      */
+/*                                                                      */
+/* 各省 .nm 的 address 段是 places_auto.db 同 schema 的省 bbox 子库，     */
+/* id 保持全国库全局唯一 ⇒ 合并 = INSERT OR IGNORE（省界边际重叠天然去重）。*/
+/* 2026-12-07：.nm 由此自包含——分发包不带 sidecar 也有地名/搜索/告警。     */
+/* ------------------------------------------------------------------ */
+
+/* 与 tools/places_build.c kSchema 一致（含 label_nearest_admin 依赖的索引） */
+static const char *k_addr_schema =
+    "CREATE TABLE IF NOT EXISTS place(  id     INTEGER PRIMARY KEY,"
+    "                     name   TEXT    NOT NULL,"
+    "                     lat    REAL    NOT NULL,"
+    "                     lon    REAL    NOT NULL,"
+    "                     kind   INTEGER NOT NULL,"
+    "                     weight INTEGER NOT NULL,"
+    "                     sub    INTEGER NOT NULL DEFAULT 0);"
+    "CREATE TABLE IF NOT EXISTS gram(   gram     TEXT    NOT NULL,"
+    "                     place_id INTEGER NOT NULL,"
+    "                     PRIMARY KEY(gram, place_id)) WITHOUT ROWID;"
+    "CREATE TABLE IF NOT EXISTS alarm(  id     INTEGER PRIMARY KEY,"
+    "                     lat    REAL    NOT NULL,"
+    "                     lon    REAL    NOT NULL,"
+    "                     type   INTEGER NOT NULL,"
+    "                     maxspeed_kmh INTEGER NOT NULL DEFAULT 0,"
+    "                     direction    INTEGER NOT NULL DEFAULT 0);"
+    "CREATE INDEX IF NOT EXISTS place_latlon ON place(lat,lon);"
+    "CREATE INDEX IF NOT EXISTS alarm_latlon ON alarm(lat,lon);";
+
+/* 懒合并：全部已加载省的 address 子库 → 一份全国镜像（sqlite 文件字节）。
+ * 失败返回 NULL（镜像字段保持 NULL，下次重试）。 */
+static const uint8_t *addr_build_image(MapSet *ms)
+{
+    /* 收集有 address 段的省 */
+    const NmFile **subs = NULL;
+    int n_sub = 0;
+    for (int i = 0; i < ms->n; i++) {
+        const NmFile *nf = ms->srcs[i].nm ? nm_address_find(ms->srcs[i].nm, "places.db") : NULL;
+        if (nf && nf->data && nf->size > 0) n_sub++;
+    }
+    if (n_sub == 0) return NULL;
+    subs = malloc((size_t)n_sub * sizeof(*subs));
+    if (!subs) return NULL;
+    int k = 0;
+    for (int i = 0; i < ms->n; i++) {
+        const NmFile *nf = ms->srcs[i].nm ? nm_address_find(ms->srcs[i].nm, "places.db") : NULL;
+        if (nf && nf->data && nf->size > 0) subs[k++] = nf;
+    }
+
+    sqlite3 *db = NULL;
+    int rc = sqlite3_open(":memory:", &db);
+    if (rc != SQLITE_OK) {
+        fprintf(stderr, "图集: 内嵌地名库合并失败: %s\n", db ? sqlite3_errmsg(db) : "?");
+        if (db) sqlite3_close(db);
+        free(subs);
+        return NULL;
+    }
+    sqlite3_exec(db, "PRAGMA journal_mode=OFF", NULL, NULL, NULL);
+    sqlite3_exec(db, "PRAGMA synchronous=OFF", NULL, NULL, NULL);
+
+    char *err = NULL;
+    if (sqlite3_exec(db, "BEGIN", NULL, NULL, &err) == SQLITE_OK &&
+        sqlite3_exec(db, k_addr_schema, NULL, NULL, &err) == SQLITE_OK) {
+        for (int i = 0; i < n_sub; i++) {
+            /* 子库镜像挂成只读 schema pN（buffer 交 sqlite 持有）。
+             * ★ deserialize 只能落在已 ATTACH 的 schema 上——先挂个 :memory:
+             *   占位再替换，否则直接踩空（实测段错误）。 */
+            uint8_t *copy = sqlite3_malloc64(subs[i]->size);
+            if (!copy) continue;
+            memcpy(copy, subs[i]->data, subs[i]->size);
+            char sname[32];
+            snprintf(sname, sizeof(sname), "p%d", i);
+            char att[64];
+            snprintf(att, sizeof(att), "ATTACH ':memory:' AS %s;", sname);
+            if (sqlite3_exec(db, att, NULL, NULL, NULL) != SQLITE_OK) {
+                sqlite3_free(copy);
+                fprintf(stderr, "图集: ATTACH %s 失败（跳过该省子库）\n", sname);
+                continue;
+            }
+            if (sqlite3_deserialize(db, sname, copy,
+                                    (sqlite3_int64)subs[i]->size,
+                                    (sqlite3_int64)subs[i]->size,
+                                    SQLITE_DESERIALIZE_FREEONCLOSE |
+                                    SQLITE_DESERIALIZE_READONLY) != SQLITE_OK) {
+                sqlite3_free(copy);
+                fprintf(stderr, "图集: %s 的内嵌子库镜像坏（跳过）\n", ms->srcs[i].name);
+                continue;
+            }
+            /* schema 一致 + id 全局唯一 ⇒ 三表直接 INSERT OR IGNORE */
+            const char *ins_sql[3] = {
+                "INSERT OR IGNORE INTO main.place SELECT * FROM %s.place;",
+                "INSERT OR IGNORE INTO main.gram  SELECT * FROM %s.gram;",
+                "INSERT OR IGNORE INTO main.alarm SELECT * FROM %s.alarm;",
+            };
+            for (int t = 0; t < 3; t++) {
+                char sql[128];
+                snprintf(sql, sizeof(sql), ins_sql[t], sname);
+                if (sqlite3_exec(db, sql, NULL, NULL, &err) != SQLITE_OK) {
+                    fprintf(stderr, "图集: 内嵌地名库并入失败（%s.%s）: %s\n",
+                            sname, t == 0 ? "place" : t == 1 ? "gram" : "alarm",
+                            err ? err : "?");
+                    sqlite3_free(err);
+                    err = NULL;
+                }
+            }
+        }
+        sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
+    } else {
+        fprintf(stderr, "图集: 内嵌地名库建表失败: %s\n", err ? err : "?");
+    }
+    sqlite3_free(err);
+    free(subs);
+
+    /* 序列化成完整文件镜像（各消费端各自 deserialize 出独立连接，
+     * 与 sidecar 的「标注+搜索双连接」约定一致） */
+    sqlite3_int64 img_sz = 0;
+    uint8_t *img = NULL;
+    {
+        unsigned char *ser = sqlite3_serialize(db, "main", &img_sz, 0);
+        sqlite3_close(db);
+        if (!ser || img_sz <= 0 || img_sz > 0xFFFFFFFFu) {
+            if (ser) sqlite3_free(ser);
+            fprintf(stderr, "图集: 内嵌地名库序列化失败\n");
+            return NULL;
+        }
+        img = malloc((size_t)img_sz);
+        if (!img) { sqlite3_free(ser); return NULL; }
+        memcpy(img, ser, (size_t)img_sz);
+        sqlite3_free(ser);
+    }
+    ms->addr_img = img;
+    ms->addr_img_len = (uint32_t)img_sz;
+    printf("图集: 内嵌地名库镜像 %u 字节（%d 个省子库合并）\n",
+           ms->addr_img_len, n_sub);
+    return img;
+}
+
+const uint8_t *mapset_addr_image(MapSet *ms, uint32_t *out_len)
+{
+    if (out_len) *out_len = 0;
+    if (!ms) return NULL;
+    if (!ms->addr_img && addr_build_image(ms) == NULL) return NULL;
+    if (out_len) *out_len = ms->addr_img_len;
+    return ms->addr_img;
+}
+
+void *mapset_addr_open_image(const uint8_t *img, uint32_t len)
+{
+    return (void *)sk_sqlite_open_mem(img, len);
 }
 
 void mapset_totals(const MapSet *ms, uint64_t *nodes, uint64_t *edges)

@@ -18,7 +18,7 @@ export PATH="$HOME/.local/usr/bin:$PATH"
 
 # 排错用：三条都必须有输出
 if [ "${SKEDADDLE_ENV_QUIET:-0}" != "1" ]; then
-    printf 'sdl2(可选)  %s\n' "$(pkg-config --modversion sdl2 2>&1)"
+    printf 'sdl2(仅对照工具可选) %s\n' "$(pkg-config --modversion sdl2 2>&1)"
     printf 'libprotobuf-c %s\n' "$(pkg-config --modversion libprotobuf-c 2>&1)"
     printf 'protoc-c    %s\n' "$(command -v protoc-c || echo 'NOT FOUND')"
 fi

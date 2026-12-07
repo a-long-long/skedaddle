@@ -86,6 +86,11 @@ int search_add_external(SearchDb *d, const SearchExtPoi *items, int n);
 SearchDb *search_open(const char *db_path);
 void      search_close(SearchDb *d);
 
+/* 从内存镜像打开（.nm 第 4 段 address 的内嵌地名库，完整 sqlite 文件字节）。
+ * schema 与 sidecar 一致 ⇒ 查询路径零改动。失败返回 NULL（镜像坏 /
+ * sqlite < 3.36 无 deserialize——调用方应回落 sidecar）。 */
+SearchDb *search_open_mem(const uint8_t *img, uint32_t img_len);
+
 /* 查询。
  *   q          UTF-8 关键词（空串 → 直接返回 0 条，不报错）
  *   have_center 非 0 时按到 (clat,clon) 的距离排序

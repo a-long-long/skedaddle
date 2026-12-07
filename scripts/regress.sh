@@ -289,6 +289,24 @@ else
     printf '%-28s SKIP（无 %s/beijing 数据）\n' "nm_pack_roundtrip" "$GRAPH"
 fi
 
+# ---- .nm 第 4 段 address（内嵌地名库）+ 清单文件（2026-12-07）----
+# 四条缺一不可：① 带 --places 打包且 round-trip 仍逐字节一致（address 是
+# 虚拟文件，不碰源目录对比）；② nm_read_test 验 places.db 是 sqlite 镜像；
+# ③ mapset_nm_test 合并多省镜像并跑真实 SQL（place/gram/alarm + gram↔place
+# join，两端任何一步坏了这里红）；④ mapset_load 目录模式优先按清单加载。
+# v2 兼容路径已删：伪 v2 头必须被拒收（NM-V2-REJECTED 负向判据）。
+if [ -d "$GRAPH/beijing" ] && [ -f "$ROOT/products/places_auto.db" ]; then
+    mkdir -p "$SHOTS/nmidx"
+    run nm_pack_addr "NM-VERIFY-OK" bash -c \
+"\"$BUILD/skedaddle_nm_pack\" --in=\"$GRAPH/beijing\" --out=\"$SHOTS/nmidx/beijing.nm\" --places=\"$ROOT/products/places_auto.db\" --level=1 >/dev/null && \"$BUILD/skedaddle_nm_read_test\" \"$SHOTS/nmidx/beijing.nm\" --verify=\"$GRAPH/beijing\""
+    run nm_addr_merge "NM-ADDR-OK" "$BUILD/skedaddle_mapset_nm_test" "$SHOTS/nmidx/beijing.nm"
+    run nm_index_load "按清单加载" "$BUILD/skedaddle_mapset_nm_test" "$SHOTS/nmidx"
+else
+    printf '%-28s SKIP（无 beijing 数据或无 places_auto.db）\n' "nm_pack_addr"
+fi
+{ printf 'NMAP'; printf '\002\000\000\000'; head -c 120 /dev/zero; } > "$SHOTS/v2_fake.nm"
+run nm_v2_reject "NM-V2-REJECTED" "$BUILD/skedaddle_nm_read_test" "$SHOTS/v2_fake.nm" --expect-fail
+
 # ---- 设置持久化（完整设置系统）----
 run skedaddle_settings_selftest "SETTINGS-OK" "$BUILD/skedaddle_settings_selftest"
 

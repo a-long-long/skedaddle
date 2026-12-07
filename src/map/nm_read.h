@@ -1,12 +1,20 @@
 /* nm_read.h — 读取 .nm 单文件格式（skedaddle_nm_pack 产物）
  *
  * 格式（见 tools/nm_pack.c 注释）：
- *   Header 128B: magic/NMAP, version, nsec, bbox(w,e,s,n)；v3 另有 header CRC32
+ *   Header 128B: magic/NMAP, version, nsec, bbox(w,e,s,n)，header CRC32
  *   Section 目录表 nsec × 32B: name[24], offset（段内头）, size（含内部头）
- *   Section 内部：[nfiles][TOC nfiles×(v3:12B / v2:8B)][文件名池][数据]
- *     v3 TOC: path_off + raw_sz + zstd_sz（0=空文件，0xFFFFFFFF=未压缩原文）
- *     v2 TOC: path_off + raw_sz（读取端扫描 zstd 帧头猜边界，仅兼容旧产物）
+ *   Section 内部：[nfiles][TOC nfiles×12B][文件名池][数据]
+ *     TOC: path_off + raw_sz + zstd_sz（0=空文件，0xFFFFFFFF=未压缩原文）
  *
+ * 段（按目录表查找，routing 必备，其余可选）：
+ *   routing  热数据：nodes/edges/rev/lanes/restrictions —— 打开即全解压
+ *   disp     冷数据：t_X_Y.* + names/tiles/edgelist/disp.idx —— 按需解压
+ *   contour  等高线三件套 —— 打开即全解压
+ *   address  地名库子集（places.db，同 places_auto.db schema 的省 bbox 子集，
+ *            id 保持全国库全局唯一）—— 打开即解压，由 mapset 合并成一份
+ *            可搜索/标注的内嵌库（.nm 分发自包含，不再依赖 sidecar）
+ *
+ * v3 起只认 version=3：v2 旧产物（无 CRC、TOC 无压缩大小）请用 nm_pack 重转。
  * 第一步：nm_open() + routing 段解压到内存。
  * 2a：把 NmFile 包装成 NMBinFile 塞进 MapSrc。
  */
@@ -39,7 +47,7 @@ typedef struct {
 
 typedef struct {
     /* header */
-    uint32_t version;                        /* 2 或 3 */
+    uint32_t version;                        /* 恒为 3（v2 已删除，旧产物须重转） */
     int32_t bbox_w, bbox_e, bbox_s, bbox_n;  /* e7 */
 
     /* routing 段解压后的文件列表（全部预解压到内存） */
@@ -49,6 +57,11 @@ typedef struct {
     /* contour 段解压后的文件列表（全部预解压到内存） */
     NmFile *contour;
     int     n_contour;
+
+    /* address 段解压后的文件列表（目前至多 places.db；全部预解压到内存，
+     * 由 mapset 合并成一份内嵌地名库。缺段 = 旧包/未带 --places，NULL） */
+    NmFile *address;
+    int     n_address;
 
     /* disp 段 TOC（不预解压，按需解压） */
     NmToc  *disp_toc;
@@ -77,6 +90,9 @@ int  nm_disp_decompress(const NmMap *m, const char *name,
 
 /* 2a-1：按名查找 contour 段文件 */
 const NmFile *nm_contour_find(const NmMap *m, const char *name);
+
+/* 按名查找 address 段文件（如 "places.db"），找不到返回 NULL */
+const NmFile *nm_address_find(const NmMap *m, const char *name);
 
 /* 2a：把 NmFile 内存块包装成 NMBinFile（mapped=0, malloc 模式）
  * rec_size: 每条记录字节数（nodes=20, edges=18, osm_ids=8）

@@ -9,6 +9,7 @@
 #include <sqlite3.h>
 
 #include "utils/geo.h"
+#include "utils/sqlite_mem.h"
 
 /* ---------------------------------------------------------------------------
  * 实现要点见 search.h 顶部。这里只写三件容易写错的事：
@@ -336,6 +337,20 @@ SearchDb *search_open(const char *db_path)
         if (db) sqlite3_close(db);
         return NULL;
     }
+    SearchDb *d = calloc(1, sizeof(*d));
+    if (!d) { sqlite3_close(db); return NULL; }
+    d->db = db;
+    sqlite3_prepare_v2(db, "SELECT name,lat,lon,kind,weight FROM place WHERE id=?",
+                       -1, &d->st_one, NULL);
+    return d;
+}
+
+SearchDb *search_open_mem(const uint8_t *img, uint32_t img_len)
+{
+    /* 内嵌地名库（.nm 第 4 段）：完整 sqlite 文件镜像 → 只读连接。
+     * schema 与 sidecar 一致 ⇒ 查询路径零改动。 */
+    sqlite3 *db = sk_sqlite_open_mem(img, img_len);
+    if (!db) return NULL;
     SearchDb *d = calloc(1, sizeof(*d));
     if (!d) { sqlite3_close(db); return NULL; }
     d->db = db;

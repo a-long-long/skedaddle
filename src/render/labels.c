@@ -1,6 +1,7 @@
 #include "render/labels.h"
 #include "render/band.h"
 #include "search/search.h"
+#include "utils/sqlite_mem.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -102,6 +103,20 @@ int label_cache_init(LabelCache *lc, const char *db_path)
     if (sqlite3_open_v2(db_path, &lc->db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
         fprintf(stderr, "地名库打不开 %s（无地名标注）\n", db_path);
         lc->db = NULL;
+        return -1;
+    }
+    return 0;
+}
+
+int label_cache_open_mem(LabelCache *lc, const uint8_t *img, uint32_t img_len)
+{
+    memset(lc, 0, sizeof(*lc));
+    poi_ext_load(lc);
+    /* 内嵌地名库（.nm 第 4 段）：完整 sqlite 文件镜像 → 只读连接。
+     * 镜像坏 / sqlite 太老（<3.36 无 deserialize）返回 -1，调用方回落 sidecar。 */
+    lc->db = sk_sqlite_open_mem(img, img_len);
+    if (!lc->db) {
+        fprintf(stderr, "内嵌地名库打不开（镜像 %u 字节或 sqlite 版本不足）\n", img_len);
         return -1;
     }
     return 0;
