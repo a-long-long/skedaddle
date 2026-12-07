@@ -530,6 +530,13 @@ void WorkbenchWindow::onPackClicked()
     QStringList args;
     args << "--in=" + inDir << "--out=" + outFile;
 
+    /* 自动带全国地名库（--places）——如果存在就抽 bbox 子集打包进 address 段 */
+    const QString placesDb = m_repo + "/products/places_auto.db";
+    if (QFile::exists(placesDb)) {
+        args << "--places=" + placesDb;
+        m_packLog->append(tr("（含地名库 %1）").arg(placesDb));
+    }
+
     runCli(&m_packProc, m_packBtn, m_packLog, prog, args, m_repo,
            [this, outFile](bool ok) {
         if (ok) {
