@@ -69,6 +69,26 @@
 #include <sqlite3.h>
 #include <zstd.h>
 
+/* 64 位文件偏移：Windows/MinGW 的 long 是 32 位，4GB 偏移会回绕成负数。
+ * 统一走 64 位 API；POSIX 侧用 ftello/fseeko，不依赖平台特有的 long 宽度。 */
+static int64_t nm_ftell64(FILE *f)
+{
+#if defined(_WIN32)
+    return (int64_t)_ftelli64(f);
+#else
+    return (int64_t)ftello(f);
+#endif
+}
+
+static int nm_fseek64(FILE *f, int64_t off, int whence)
+{
+#if defined(_WIN32)
+    return _fseeki64(f, off, whence);
+#else
+    return fseeko(f, (off_t)off, whence);
+#endif
+}
+
 /* 文件名（nm_pack 是独立小工具，不链 utils/plat，自己算 basename） */
 static const char *base_name_of(const char *p)
 {
@@ -197,9 +217,9 @@ static uint8_t *slurp(const char *path, uint32_t *out_sz)
 {
     FILE *df = fopen(path, "rb");
     if (!df) return NULL;
-    fseek(df, 0, SEEK_END);
-    long fsz = ftell(df);
-    fseek(df, 0, SEEK_SET);
+    nm_fseek64(df, 0, SEEK_END);
+    int64_t fsz = nm_ftell64(df);
+    nm_fseek64(df, 0, SEEK_SET);
     if (fsz < 0) { fclose(df); return NULL; }
     uint8_t *buf = malloc((size_t)fsz ? (size_t)fsz : 1);
     if (!buf) { fclose(df); return NULL; }
@@ -281,8 +301,8 @@ static int wbuf(FILE *f, const void *p, size_t n)
 static int over_4g(FILE *f, const char *what)
 {
     /* 用 long long 避免 32 位 long 下 0xFFFFFFF0u 强转成 -16 的陷阱 */
-    long long pos = _ftelli64(f);
-    if (pos > (long long)0xFFFFFFF0LL) {
+    int64_t pos = nm_ftell64(f);
+    if (pos > (int64_t)0xFFFFFFF0LL) {
         fprintf(stderr, "ERROR: %s 已超 4GB（.nm v3 为 uint32 偏移，单省打包上限），"
                         "全国级数据请按省拆分\n", what);
         return 1;
@@ -481,12 +501,12 @@ static void index_update(const char *out_path, const char *name,
     }
     /* 追加新条目 */
     const char *base = out_path + (slash ? (size_t)(slash - out_path) + 1 : 0);
-    long fsz = 0;
+    int64_t fsz = 0;
     FILE *sf = fopen(out_path, "rb");
-    if (sf) { fseek(sf, 0, SEEK_END); fsz = ftell(sf); fclose(sf); }
+    if (sf) { nm_fseek64(sf, 0, SEEK_END); fsz = nm_ftell64(sf); fclose(sf); }
     char ent[2048];
-    snprintf(ent, sizeof(ent), "%s\t%s\t%u\t%d\t%d\t%d\t%d\t%ld\n",
-             name, base, ver, w, e, s, n, fsz);
+    snprintf(ent, sizeof(ent), "%s\t%s\t%u\t%d\t%d\t%d\t%d\t%lld\n",
+             name, base, ver, w, e, s, n, (long long)fsz);
     if (n_lines == cap) {
         cap = cap ? cap * 2 : 16;
         char **t = realloc(lines, cap * sizeof(char *));
@@ -687,7 +707,7 @@ int main(int argc, char **argv)
         if (!ent) { fprintf(stderr, "ERROR: OOM\n"); goto write_fail; }
 
         /* 目录表 offset = 段内头（nfiles）位置，size 含内部头 */
-        long sec_off = ftell(f);
+        int64_t sec_off = nm_ftell64(f);
 
         /* 文件名池 path_off 预分配（与数据顺序一致） */
         uint32_t name_off = 0, idx = 0;
@@ -700,7 +720,7 @@ int main(int argc, char **argv)
 
         /* nfiles + TOC 占位 */
         if (wbuf(f, &nfiles, 4) != 0) goto write_fail;
-        long toc_base = ftell(f);
+        int64_t toc_base = nm_ftell64(f);
         for (uint32_t i = 0; i < nfiles; i++) {
             uint8_t z[12] = {0};
             if (wbuf(f, z, NM_TOC_ENT) != 0) goto write_fail;
@@ -712,7 +732,7 @@ int main(int argc, char **argv)
             uint32_t rel_len = (uint32_t)strlen(fl.paths[i]) + 1;
             if (wbuf(f, fl.paths[i], rel_len) != 0) goto write_fail;
         }
-        while ((ftell(f) & 3) != 0) fputc(0, f);
+        while ((nm_ftell64(f) & 3) != 0) fputc(0, f);
 
         /* 数据单遍：压缩或原文，TOC 条目现场记录 */
         uint32_t total_written = 0, total_raw = 0;
@@ -775,10 +795,10 @@ int main(int argc, char **argv)
             idx++;
             if (over_4g(f, want)) goto write_fail;
         }
-        while ((ftell(f) & 3) != 0) fputc(0, f);
+        while ((nm_ftell64(f) & 3) != 0) fputc(0, f);
 
         /* 回写 TOC：path_off + raw_sz + zstd_sz */
-        if (fseek(f, toc_base, SEEK_SET) != 0) goto write_fail;
+        if (nm_fseek64(f, toc_base, SEEK_SET) != 0) goto write_fail;
         for (uint32_t i = 0; i < nfiles; i++) {
             if (wbuf(f, &ent[i], NM_TOC_ENT) != 0) goto write_fail;
         }
@@ -788,7 +808,7 @@ int main(int argc, char **argv)
          * ★ 条目布局 name[24]+offset+size：必须写 +24/+28 —— v2 曾写到 +0/+4，
          *   把 section 名覆盖成数字（这就是 v2 读取端"目录表不可信，只能顺序猜"
          *   的根因，2026-12-07 排缺陷时揪出）。 */
-        long end = ftell(f);
+        int64_t end = nm_ftell64(f);
         sec[s].offset = (uint32_t)sec_off;
         sec[s].size   = (uint32_t)(end - sec_off);
         if (fseek(f, NM_HEADER_SIZE + s * NM_SECTION_HDR + 24, SEEK_SET) != 0) goto write_fail;
