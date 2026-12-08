@@ -650,5 +650,8 @@ int offscreen_shot_main(int argc, char **argv)
     actx.n_gpx_in    = n_gpx_in;
     int rc = app_offscreen_audit(&a, buf, w, h, w * 4, &st, &actx);
     free(buf);
+    /* .nm 模式每个省有专用临时 payload 目录，不释放会一次离屏残留数 GB。
+     * 放最后：审计要先读完 st / ms 的诊断信息。 */
+    mapset_free(&a.ms);
     return rc;
 }
