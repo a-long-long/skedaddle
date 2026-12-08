@@ -6,10 +6,11 @@
     一个字节都不改，加载期也不读它（否则会破坏按需 mmap）。
   · 表内存的是「每个数据文件」的全文件 sha256、逐 4 KiB 块 sha256、大小；
     对 NMBIN 文件额外记 record_sha256 与头内 O2 摘要，形成 O2 ↔ O3 闭环。
-  · ★ 口径纠偏：O2 头里的摘要是 sha256(**记录区**，从 @512 起 payload_bytes)，
-    不是全文件 sha256。所以 manifest 的 zip 整包哈希、块表的文件全哈希、
-    O2 的记录区摘要是三个不同口径，不能互相代替；这里逐项分开记并在校验时
-    交叉核对「头内 digest == 记录区重算值」。
+  · ★ 口径纠偏：O2 头里的摘要是 sha256(**解压后的记录区**，逻辑长度
+    payload_bytes)，不是全文件 sha256。NMBIN 可能带 FLAG_ZSTD(bit1)：盘上
+    @512 起是 zstd 帧，必须先解压再算，否则「头内 digest == 记录区重算值」
+    会对不上（2026-12-08 重抽 8 省时踩到）。三者口径不同、不可互替：
+    manifest 整包哈希、块表全文件哈希、O2 记录区摘要。
   · P2-A 第一档：除权威源 chunks.json 外，同源产出 chunks.json.gz（mtime=0、
     固定 level 9 ⇒ 逐字节可复现），打印 sha256 供服务端作 ETag / 304。
     ★ gz 只是**可选加速**：chunks.json 格式、老客户端解析、差分数据路径一律不改；
@@ -29,6 +30,8 @@
           CHUNKS-SIDECAR-INJECT-CAUGHT；任何不一致 rc=1（判成功看退出码）。
 """
 
+import ctypes
+import ctypes.util
 import gzip
 import hashlib
 import io
@@ -57,6 +60,7 @@ FIELD_BYTES = 24
 MAX_FIELDS = 16
 DATA_OFF = HDR_BYTES + FIELD_BYTES * MAX_FIELDS
 FLAG_DIGEST = 0x1
+FLAG_ZSTD = 0x2          # 与 binfmt.h 的 NMBIN_FLAG_ZSTD 一致：记录区是 zstd 帧
 OFF_FLAGS = 32
 OFF_PAYLOAD = 36
 OFF_DIGEST = 76
@@ -89,28 +93,68 @@ def _sha(b):
 
 
 def nmbin_info(path):
-    """(头内摘要 hex 或 '', 记录区起点, 记录区长度)；非 NMBIN 返回 ('', None, None)。"""
+    """(头内摘要 hex, 记录区起点, 逻辑长度, 是否 zstd)；非 NMBIN 返回 ('', None, None, False)。"""
     with open(path, "rb") as f:
         h = f.read(HDR_BYTES)
     if len(h) < HDR_BYTES or h[:8] != NMBIN_MAGIC:
-        return "", None, None
+        return "", None, None, False
     flags = struct.unpack_from("<I", h, OFF_FLAGS)[0]
     payload = struct.unpack_from("<Q", h, OFF_PAYLOAD)[0]
     dig = h[OFF_DIGEST:OFF_DIGEST + 32].hex() if (flags & FLAG_DIGEST) else ""
-    return dig, DATA_OFF, payload
+    return dig, DATA_OFF, payload, bool(flags & FLAG_ZSTD)
 
 
-def record_sha256(path, off, length):
+_libzstd = None
+
+
+def _zstd():
+    global _libzstd
+    if _libzstd is None:
+        name = ctypes.util.find_library("zstd") or "libzstd.so.1"
+        lib = ctypes.CDLL(name)
+        lib.ZSTD_findFrameCompressedSize.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        lib.ZSTD_findFrameCompressedSize.restype = ctypes.c_size_t
+        lib.ZSTD_decompress.argtypes = [
+            ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+        lib.ZSTD_decompress.restype = ctypes.c_size_t
+        lib.ZSTD_isError.argtypes = [ctypes.c_size_t]
+        lib.ZSTD_isError.restype = ctypes.c_uint
+        lib.ZSTD_getErrorName.argtypes = [ctypes.c_size_t]
+        lib.ZSTD_getErrorName.restype = ctypes.c_char_p
+        _libzstd = lib
+    return _libzstd
+
+
+def zstd_decompress(blob, expected):
+    """把单帧 zstd 解压到 expected 字节；失败抛异常。"""
+    lib = _zstd()
+    src = ctypes.create_string_buffer(blob)
+    csize = lib.ZSTD_findFrameCompressedSize(src, len(blob))
+    if lib.ZSTD_isError(csize):
+        raise RuntimeError("zstd 帧头无效: " + lib.ZSTD_getErrorName(csize).decode())
+    dst = ctypes.create_string_buffer(expected)
+    n = lib.ZSTD_decompress(dst, expected, src, csize)
+    if lib.ZSTD_isError(n):
+        raise RuntimeError("zstd 解压失败: " + lib.ZSTD_getErrorName(n).decode())
+    if n != expected:
+        raise RuntimeError("zstd 解压长度 %d != payload_bytes %d" % (n, expected))
+    return dst.raw[:n]
+
+
+def record_sha256(path, off, length, zstd=False):
     h = hashlib.sha256()
     with open(path, "rb") as f:
         f.seek(off)
-        left = length
-        while left:
-            b = f.read(min(1 << 20, left))
-            if not b:
-                break
-            h.update(b)
-            left -= len(b)
+        if zstd:
+            h.update(zstd_decompress(f.read(), length))
+        else:
+            left = length
+            while left:
+                b = f.read(min(1 << 20, left))
+                if not b:
+                    break
+                h.update(b)
+                left -= len(b)
     return h.hexdigest()
 
 
@@ -126,9 +170,9 @@ def build_entry(path):
             whole.update(b)
             chunks.append(_sha(b))
     e = {"size": size, "sha256": whole.hexdigest(), "chunks": chunks}
-    dig, off, ln = nmbin_info(path)
+    dig, off, ln, zstd = nmbin_info(path)
     if off is not None:
-        rec = record_sha256(path, off, ln)
+        rec = record_sha256(path, off, ln, zstd)
         e["record_sha256"] = rec
         e["nmbin_digest"] = dig
         # 生成端就拦下「头里写了摘要、记录区却对不上」的产物（O2 ↔ O3 闭环）。
@@ -275,9 +319,9 @@ def verify(d, table=None):
             fails.append("%s 第 %d 块哈希不符" % (n, bad_at))
         if whole.hexdigest() != e.get("sha256"):
             fails.append("%s 全文件 sha256 不符" % n)
-        dig, off, ln = nmbin_info(p)
+        dig, off, ln, zstd = nmbin_info(p)
         if off is not None:
-            rec = record_sha256(p, off, ln)
+            rec = record_sha256(p, off, ln, zstd)
             if rec != e.get("record_sha256"):
                 fails.append("%s record_sha256 不符" % n)
             if dig != e.get("nmbin_digest", ""):
