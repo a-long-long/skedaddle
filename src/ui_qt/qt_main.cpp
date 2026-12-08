@@ -1,7 +1,7 @@
 /* skedaddle —— skedaddle 的 Qt 前端入口（★ 唯一的交互前端）。
  *
  * 用法：
- *   ./skedaddle [--graph=products/graph/beijing] [--w=1280] [--h=800]
+ *   ./skedaddle [--graph=products/maps] [--w=1280] [--h=800]
  *               [--font=<路径.ttf|none>] [--font-size=14]
  *               [--no-autobuild] [--sources=<目录>]
  *               [--pbf-display=<sources目录>[:LRU上限]] [--q=<查询词>]
@@ -19,6 +19,7 @@
 #include <QFileDialog>
 #include <QMessageBox>
 #include <QDir>
+#include <QFileInfo>
 #include <QIcon>
 #include <QNetworkProxyFactory>
 #include <QNetworkProxy>
@@ -52,13 +53,24 @@ static int parse_ll(const char *s, double *lat, double *lon)
     return 0;
 }
 
-/* 判定一个目录是否为有效地图目录：单省（含 nodes.bin）或图集（子目录含
- * manifest.txt / nodes.bin）。与 mapset_load 的判定一致，用于双击场景自动
- * 回退解析地图路径。 */
+/* 判定一个路径是否为有效地图目录。支持三种运行时格式：
+ *   · 单省 .nm 文件                    products/maps/beijing.nm
+ *   · .nm 图集目录（有 nm_index.txt 或 *.nm） products/maps
+ *   · 旧目录格式（含 nodes.bin / manifest.txt）products/graph[/beijing]
+ * 与 mapset_load 的判定一致，用于双击场景自动回退解析地图路径。 */
 static bool is_graph_dir(const char *path)
 {
-    QDir d(QString::fromUtf8(path));
+    QFileInfo fi(QString::fromUtf8(path));
+    if (fi.isFile() && fi.suffix().compare(QStringLiteral("nm"),
+                                           Qt::CaseInsensitive) == 0)
+        return true;
+
+    QDir d(fi.absoluteFilePath());
     if (!d.exists()) return false;
+    if (d.exists(QStringLiteral("nm_index.txt"))) return true;
+    if (!d.entryList(QStringList() << QStringLiteral("*.nm"),
+                     QDir::Files | QDir::NoDotAndDotDot).isEmpty())
+        return true;
     if (d.exists(QStringLiteral("nodes.bin"))) return true;
     for (QString s : d.entryList(QDir::Dirs | QDir::NoDotAndDotDot)) {
         QDir sd(d.filePath(s));
@@ -70,7 +82,8 @@ static bool is_graph_dir(const char *path)
 
 int main(int argc, char **argv)
 {
-    const char *graph = "products/graph";   /* 默认多省图集根：只挂单省会让其他区域只剩地名 */
+    const char *graph = "products/maps";    /* 默认 .nm 图集根：8 省单文件，启动只需清单 */
+    int graph_explicit = 0;                  /* --graph 显式给出时优先于环境变量 */
     int w = 1280, h = 800;
     const char *font = NULL;          /* NULL = 默认字体候选链 */
     int font_size = 0;
@@ -113,7 +126,10 @@ int main(int argc, char **argv)
     ab.enable = 1;
 
     for (int i = 1; i < argc; i++) {
-        if (strncmp(argv[i], "--graph=", 8) == 0) graph = argv[i] + 8;
+        if (strncmp(argv[i], "--graph=", 8) == 0) {
+            graph = argv[i] + 8;
+            graph_explicit = 1;
+        }
         else if (strncmp(argv[i], "--w=", 4) == 0) w = atoi(argv[i] + 4);
         else if (strncmp(argv[i], "--h=", 4) == 0) h = atoi(argv[i] + 4);
         else if (strncmp(argv[i], "--font=", 7) == 0) font = argv[i] + 7;
@@ -259,40 +275,44 @@ int main(int argc, char **argv)
      * 进程纹丝不动，只能 SIGKILL）。现在不碰 SDL，这个坑整个消失：
      * Qt 的信号处理是 Qt 自己的，与 SDL 无关。 */
 
-    /* ★ 双击 exe 时工作目录 = exe 所在目录，默认相对路径 products/graph
+    /* ★ 双击 exe 时工作目录 = exe 所在目录，默认相对路径 products/maps
      * 解析不到 ⇒ app_init 直接 return 1、窗口根本没建出来，用户只看到"点了没反应"。
-     * 这里按候选回退解析出真实地图目录：显式 --graph → 相对 cwd → 从 exe 目录
-     * 向上各层找 products/graph → 扫描图集 → SKEDADDLE_GRAPH 环境变量 →
-     * 最后弹窗让用户选。都不中才报错退出（且弹框而非静默退出）。 */
+     * 这里按候选回退解析出真实地图目录：显式 --graph → SKEDADDLE_GRAPH →
+     * 相对 cwd / 从 exe 目录向上各层找 products/maps，再回退旧目录格式
+     * products/graph → 最后弹窗让用户选。都不中才报错退出（且弹框而非静默退出）。 */
     static char g_graph_buf[4096];
     const char *resolved = graph;
     {
         QString chosen;
-        if (is_graph_dir(graph)) {
+        const char *env_graph = getenv("SKEDADDLE_GRAPH");
+        if (graph_explicit && is_graph_dir(graph)) {
+            chosen = QString::fromUtf8(graph);
+        } else if (!graph_explicit && env_graph && is_graph_dir(env_graph)) {
+            chosen = QString::fromLocal8Bit(env_graph);
+        } else if (is_graph_dir(graph)) {
             chosen = QString::fromUtf8(graph);
         } else {
             QString exeDir = QCoreApplication::applicationDirPath();
             QStringList cands;
+            if (env_graph)
+                cands << QString::fromLocal8Bit(env_graph);
+            cands << QDir::currentPath() + "/products/maps";
             cands << QDir::currentPath() + "/products/graph";
+            /* maps 优先：默认 .nm 单文件图集。graph 只作旧数据兼容回退。 */
+            const char *roots[] = { "products/maps", "products/graph" };
             for (int k = 0; k <= 3; k++) {
                 QString base = exeDir;
                 for (int u = 0; u < k; u++) base += "/..";
-                cands << base + "/products/graph";
-                QDir gd(base + "/products/graph");
-                if (gd.exists()) {
-                    for (QString pv : gd.entryList(QDir::Dirs | QDir::NoDotAndDotDot))
-                        if (is_graph_dir(gd.filePath(pv).toUtf8().constData()))
-                            cands << gd.filePath(pv);
-                }
+                for (const char *root : roots)
+                    cands << base + "/" + root;
             }
-            if (const char *env = getenv("SKEDADDLE_GRAPH"))
-                cands << QString::fromLocal8Bit(env);
             for (const QString &c : cands)
                 if (is_graph_dir(c.toUtf8().constData())) { chosen = c; break; }
         }
         if (chosen.isEmpty()) {
             QFileDialog dlg(nullptr,
-                QStringLiteral("选择地图目录（含 nodes.bin 的省目录，或其父级的图集根）"),
+                QStringLiteral("选择地图目录（.nm 文件、含 nm_index.txt 的目录，"
+                               "或旧版含 nodes.bin 的省目录/图集根）"),
                 QString(), QString());
             dlg.setFileMode(QFileDialog::Directory);
             dlg.setOption(QFileDialog::ShowDirsOnly, true);
@@ -303,7 +323,8 @@ int main(int argc, char **argv)
         }
         if (chosen.isEmpty()) {
             QMessageBox::critical(nullptr, QStringLiteral("跑路了"),
-                QStringLiteral("未找到地图数据。请用 start.bat 启动，或在命令行加 --graph=<地图目录>。"));
+                QStringLiteral("未找到地图数据。请用 start.bat 启动，或在命令行加 "
+                               "--graph=<products/maps 或 .nm 文件>。"));
             return 1;
         }
         QByteArray ba = chosen.toUtf8();
@@ -320,7 +341,8 @@ int main(int argc, char **argv)
     if (app_init(&a, resolved, w, h, font, font_size, &ab) != 0) {
         QMessageBox::critical(nullptr, QStringLiteral("跑路了"),
             QString::fromUtf8(resolved) +
-            QStringLiteral("\n地图加载失败，请检查路径与数据完整性（需含 nodes.bin 或省子目录）。"));
+            QStringLiteral("\n地图加载失败，请检查路径与数据完整性"
+                           "（需含 .nm 文件、nm_index.txt，或旧版 nodes.bin/省子目录）。"));
         return 1;
     }
     a.qt_ui = 1;

@@ -131,7 +131,9 @@ Windows 注意：入口 `main()` 直接用（CMake 不接管 WinMain）；数学
 ```bash
 cmake -B build -DCMAKE_PREFIX_PATH=<Qt5 前缀>   # 找得到 Qt5Widgets 即可
 cmake --build build --target skedaddle -j8
-./build/skedaddle --graph=products/graph/beijing        # 参数与旧版一致
+./build/skedaddle                                      # 默认 products/maps（.nm 清单）
+./build/skedaddle --graph=products/maps/beijing.nm     # 单省 .nm
+./build/skedaddle --graph=products/graph/beijing       # 仍兼容旧目录格式
 QT_QPA_PLATFORM=offscreen ./build/skedaddle --shot=x.png # 无人值守出图
 ```
 

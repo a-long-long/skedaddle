@@ -895,6 +895,33 @@ static int looks_like_broken_prov_in_atlas(const char *graph_dir)
     return found;
 }
 
+/* .nm 图集（单文件或目录）不是 graph_extract 的产物目录，自动重建没有
+ * "缺哪个省目录就重建到哪"的语义；误走目录自愈会在 products/maps/ 下
+ * 新建散装省目录。默认地图切到 .nm 后必须在探测 sources 之前直接跳过。 */
+static int is_nm_map_root(const char *graph_dir)
+{
+    size_t n = strlen(graph_dir);
+    if (n > 3 && strcmp(graph_dir + n - 3, ".nm") == 0 &&
+        sk_file_exists(graph_dir))
+        return 1;
+
+    char p[4096];
+    if (sk_path_join(p, sizeof(p), graph_dir, "nm_index.txt") == 0 &&
+        sk_file_exists(p))
+        return 1;
+
+    SkDir *d = sk_dir_open(graph_dir);
+    if (!d) return 0;
+    const char *de;
+    int found = 0;
+    while (!found && (de = sk_dir_next(d)) != NULL) {
+        size_t dl = strlen(de);
+        if (dl > 3 && strcmp(de + dl - 3, ".nm") == 0) found = 1;
+    }
+    sk_dir_close(d);
+    return found;
+}
+
 int autobuild_repair(const char *graph_dir, const AutoBuildOpt *opt,
                      AutoBuildStat *st_out)
 {
@@ -906,6 +933,13 @@ int autobuild_repair(const char *graph_dir, const AutoBuildOpt *opt,
     memset(&o, 0, sizeof(o));   /* opt==NULL 时 py/chunks_script/lm_tool 必须为 0(NULL) */
     o.enable  = 1;
     if (opt) o = *opt;
+
+    if (is_nm_map_root(graph_dir)) {
+        fprintf(stderr, "[自动重建] .nm 地图，跳过目录格式自愈：%s\n", graph_dir);
+        st.elapsed_ms = now_ms() - t0;
+        if (st_out) *st_out = st;
+        return 0;
+    }
 
     char src_dir[4096], tool[4096];
     if (o.src_dir && *o.src_dir) {

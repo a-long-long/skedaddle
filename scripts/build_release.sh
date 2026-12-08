@@ -101,16 +101,16 @@ cd /d "%~dp0"
 rem places DB resolves against CWD; point it back to the repo root,
 rem otherwise the map shows up with no place/POI/road labels at all.
 if exist "..\..\products\places_auto.db" set SKEDADDLE_PLACES=..\..\products\places_auto.db
-skedaddle.exe --graph=..\..\products\graph\beijing
+skedaddle.exe --graph=..\..\products\maps
 EOF
 
 cat > "$DIST/README.txt" <<'EOF'
 skedaddle Release 版
 ====================
 
-【运行】双击 start.bat，自动加载本机已有的北京地图
-（本仓库 products/graph/beijing，约 370MB，由 sync_maps.sh 生成）。
-或自己指定地图目录：  skedaddle.exe --graph=<地图目录>
+【运行】双击 start.bat，自动加载本机已有的 .nm 图集
+（本仓库 products/maps，由 nm_pack 从 products/graph 打包生成）。
+或自己指定地图目录：  skedaddle.exe --graph=<地图目录或 .nm 文件>
 
 【操作】视图菜单勾选「等高线」或按 O 键开关等高线；
 鼠标拖拽平移、滚轮缩放；右上角搜索框搜地点（需 places_auto.db 地名库）。

@@ -14,7 +14,7 @@
  *   这条路径必须零 SDL）。
  *
  * 用法：
- *   skedaddle --shot-offscreen --graph=products/graph/beijing --out=/tmp/shot.bmp \
+ *   skedaddle --shot-offscreen --graph=products/maps/beijing.nm --out=/tmp/shot.bmp \
  *             --lat=39.90 --lon=116.40 --zoom=12 --w=1280 --h=800 \
  *             [--from=lat,lon --to=lat,lon --fit-route] \
  *             [--q=<查询词>] [--sim --sim-sec=<秒> --sim-deviate=<米>] \
@@ -193,7 +193,7 @@ static double *read_geojson_line(const char *path, size_t *out_n)
 
 int offscreen_shot_main(int argc, char **argv)
 {
-    const char *graph = "products/graph/beijing";
+    const char *graph = "products/maps/beijing.nm";
     const char *pbf_display = NULL;   /* PBF 显示层模式 */
     int pbf_lru = 3;
     /* 默认输出：临时目录 + 固定名（曾经写死 /tmp/...，Windows 上没有 /tmp）。
