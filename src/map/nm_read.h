@@ -15,7 +15,9 @@
  *            可搜索/标注的内嵌库（.nm 分发自包含，不再依赖 sidecar）
  *
  * v3 起只认 version=3：v2 旧产物（无 CRC、TOC 无压缩大小）请用 nm_pack 重转。
- * 第一步：nm_open() + routing 段解压到内存。
+ * 默认 nm_open() 仍把 routing 段全解压（工具/校验用）；交互前端用
+ * nm_open_ex(..., NM_OPEN_LAZY_ROUTING) 只留 routing TOC，nodes/edges 等
+ * 大文件由 nm_routing_load() 按省首次使用时解压（见 mapset 的 loaded 闸门）。
  * 2a：把 NmFile 包装成 NMBinFile 塞进 MapSrc。
  */
 #ifndef SK_NM_READ_H
@@ -28,6 +30,9 @@
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* nm_open_ex 标志：跳过 routing 全段解压，只保留 TOC 供按文件延迟解压 */
+#define NM_OPEN_LAZY_ROUTING  0x1u
 
 /* 已解压的 section 文件（内存块，调用方负责 nm_close 释放） */
 typedef struct {
@@ -53,9 +58,14 @@ typedef struct {
     uint32_t version;                        /* 恒为 3（v2 已删除，旧产物须重转） */
     int32_t bbox_w, bbox_e, bbox_s, bbox_n;  /* e7 */
 
-    /* routing 段解压后的文件列表（全部预解压到内存） */
+    /* routing 段解压后的文件列表（默认全部预解压；lazy 模式下为空） */
     NmFile *routing;       /* malloc 数组 */
     int     n_routing;
+
+    /* lazy 模式：routing 段 TOC 常驻（只有名字/偏移/尺寸，KB 级），
+     * 大文件由 nm_routing_load() 按需解压；不随 nm_close 之外的状态变化。 */
+    NmToc  *routing_toc;
+    int     n_routing_toc;
 
     /* contour 段解压后的文件列表（全部预解压到内存） */
     NmFile *contour;
@@ -79,12 +89,25 @@ typedef struct {
     char    tmp_dir[4096];
 } NmMap;
 
-/* 打开 .nm 文件，解压 routing 段。
+/* 打开 .nm 文件。flags=0 解压 routing 全段（兼容旧工具）；
+ * NM_OPEN_LAZY_ROUTING 只保留 TOC，后续按需 nm_routing_load()。
  * 返回 0 成功，-1 失败（err 可写错误描述，可传 NULL）。 */
+int  nm_open_ex(const char *path, NmMap *out, unsigned flags,
+                char *err, size_t err_sz);
 int  nm_open(const char *path, NmMap *out, char *err, size_t err_sz);
 
 /* 关闭：释放所有内存块 + mmap */
 void nm_close(NmMap *m);
+
+/* lazy 模式：按名只读 routing 文件头（NAVMIN header 128B，不解压 payload），
+ * 取 rec_count/rec_size/flags 等元数据；返回 0 成功。 */
+int  nm_routing_header(const NmMap *m, const char *name, NMBinHeader *hdr);
+
+/* lazy 模式：按名解压一个 routing 文件成 NmFile（不转移给 NMBinFile）。
+ * tmp_dir=NULL 时用 m->tmp_dir；调用方负责 nm_wrap_to_nmbin[_mmap] 或
+ * 手工释放 nf.data / nf.mmap_base。返回 0 成功。 */
+int  nm_routing_load(const NmMap *m, const char *name, NmFile *out,
+                     const char *tmp_dir);
 
 /* 按名查找 routing 段文件（如 "nodes.bin"），找不到返回 NULL */
 const NmFile *nm_routing_find(const NmMap *m, const char *name);

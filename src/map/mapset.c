@@ -454,11 +454,10 @@ static int tiles_index_ok(const NMBinFile *t)
 /* 只打开文件、不碰身份（name/dir/bbox/dup_of/loaded 由调用方保持）。
  * 重载走这个，身份不变；首次打开由 src_open 先置身份再调它。 */
 
-/* 2a-2：从 .nm 单文件加载 routing/contour 段到 MapSrc。
- * nm_path: .nm 文件路径（如 products/maps/beijing.nm）。
- * s->dir 设为 .nm 文件所在目录（disp.idx / manifest.txt 查找路径复用）。
- * 成功：s->nm 持有 NmMap 句柄，routing 内存块所有权转移给 s->nodes/edges/...。
- * 失败返回 -1，s->nm 仍为 NULL。 */
+/* 2a-2：从 .nm 单文件加载省份元数据。routing 大文件不在这里解压——
+ * 只保留 TOC 并读 nodes/edges 的 NAVMBIN 头（rec_count 供去重/指纹/日志），
+ * 真正的 nodes/edges/restr/lanes/rev 由 src_load_routing() 在首次进省时解。
+ * 这样 8 省图集启动从几十秒降到 TOC + disp.idx 的毫秒级。 */
 static int src_open_from_nm(MapSrc *s, const char *nm_path)
 {
     if (s->dmap_inflight) return -1;
@@ -468,7 +467,7 @@ static int src_open_from_nm(MapSrc *s, const char *nm_path)
     NmMap *nm = calloc(1, sizeof(NmMap));
     if (!nm) return -1;
     char err[256] = {0};
-    if (nm_open(nm_path, nm, err, sizeof(err)) != 0) {
+    if (nm_open_ex(nm_path, nm, NM_OPEN_LAZY_ROUTING, err, sizeof(err)) != 0) {
         fprintf(stderr, "图集: %s nm_open 失败: %s\n", s->name, err);
         free(nm);
         return -1;
@@ -492,35 +491,17 @@ static int src_open_from_nm(MapSrc *s, const char *nm_path)
     s->bbox[2] = nm->bbox_n;
     s->bbox[3] = nm->bbox_e;
 
-    /* routing 段：nodes/edges/restrictions/lanes/lane_names */
-    const NmFile *nodes  = nm_routing_find(nm, "nodes.bin");
-    const NmFile *edges  = nm_routing_find(nm, "edges.bin");
-    const NmFile *restrictions = nm_routing_find(nm, "restrictions.bin");
-    const NmFile *lanes  = nm_routing_find(nm, "lanes.bin");
-    const NmFile *lane_names = nm_routing_find(nm, "lane_names.bin");
-
-    if (!nodes || !edges || !nodes->data || !edges->data) {
-        fprintf(stderr, "图集: %s .nm 缺 nodes/edges\n", s->name);
+    /* 只读 128B 头拿 rec_count；data 仍为 NULL，loaded 保持 0。
+     * detect_duplicates / router_create 指纹 / mapset_totals 都只需要这个数。 */
+    NMBinHeader nh, eh;
+    if (nm_routing_header(nm, "nodes.bin", &nh) != 0 ||
+        nm_routing_header(nm, "edges.bin", &eh) != 0) {
+        fprintf(stderr, "图集: %s .nm 缺 nodes/edges 头\n", s->name);
         nm_close(nm); free(nm);
         return -1;
     }
-    /* 所有权转移：NmFile.data → NMBinFile。
-     * ★ 按需加载：nodes/edges 是最大的两个文件（beijing 121+51MB），
-     *   写临时文件 + mmap 让 OS 自动换页，不常驻物理内存。
-     *   其余小文件（restrictions/lanes/contour）走 malloc copy。 */
-    /* 用 nm_open 给本省建的唯一临时目录：多省同时加载时不能共用
-     * /tmp/nm_nodes.bin.payload（后开的省会截断先开省的 mmap → SIGBUS）。 */
-    const char *tmpdir = nm->tmp_dir[0] ? nm->tmp_dir : NULL;
-    nm_wrap_to_nmbin_mmap((NmFile *)nodes, NMBIN_KIND_NODES, SK_NODE_BYTES,
-                           tmpdir, &s->nodes);
-    nm_wrap_to_nmbin_mmap((NmFile *)edges, NMBIN_KIND_EDGES, SK_EDGE_BYTES,
-                           tmpdir, &s->edges);
-
-    s->has_restr = 0;
-    if (restrictions && restrictions->data) {
-        if (nm_wrap_to_nmbin((NmFile *)restrictions, NMBIN_KIND_RESTRICTIONS, 8, &s->restrictions) == 0)
-            s->has_restr = 1;
-    }
+    s->nodes.hdr = nh;
+    s->edges.hdr = eh;
 
     /* contour 段：beijing_contours.bin / beijing_contour_pts.bin / beijing_contour_polyrefs.bin
      * .nm 里文件名没有 <省名>_ 前缀，按 nm_contour_find 直接找。 */
@@ -540,44 +521,98 @@ static int src_open_from_nm(MapSrc *s, const char *nm_path)
         }
     }
 
-    /* 2d：lanes / lane_names（.nm 里 lanes.bin 是 u32 转向串 id 数组）
-     * lane_names.bin 是 NAVMBIN 包裹的 NamePool；其 payload 还可能带
-     * NMBIN_FLAG_ZSTD，必须先 nm_wrap_to_nmbin 解内层再交给 NamePool。 */
+    /* names.bin / tiles.bin / edgelist.bin 也按省延迟：它们虽在 disp 段，
+     * 8 省全量解压仍要几十秒。随 routing 一起在 src_load_routing() 解开；
+     * 重复省检测也在 preload_all 里等所有省都解开后再做。 */
+
+    /* 2b：disp 段——先置 s->nm，再调 disp_open() 从 disp.idx 解压网格参数 */
+    s->nm = nm;
+    s->has_disp_tiles = 0;
+    s->has_features = 0;
+    s->has_tiles = 0;
+    memset(&s->tiles, 0, sizeof(s->tiles));
+    memset(&s->edgelist, 0, sizeof(s->edgelist));
+    s->nm_rev_buf = NULL;
+    s->nm_rev_buf_len = 0;
+    if (disp_open(s) != 0) s->has_disp_tiles = 0;
+
+    printf("图集: %s 从 .nm 加载元数据（%u routing / %u disp / %u contour, tiles=%d）\n",
+           s->name, nm->n_routing_toc, nm->n_disp, nm->n_contour, s->has_disp_tiles);
+    return 0;
+}
+
+/* 按省首次进视口 / 首次算路时解压 routing 段大文件。
+ * 已经解开过直接返回；.nm 省份一旦加载就不再卸载（见 mapset_set_view），
+ * 所以 nm_rev_buf 的所有权只会在 RevIdx / src_close 之间转移一次。 */
+static int src_load_routing(MapSrc *s)
+{
+    if (!s->nm) return -1;
+    if (s->nodes.data) return 0;       /* 幂等 */
+    if (s->dmap_inflight) return -1;   /* worker 在读旧映射时必须等它结束 */
+
+    const char *tmpdir = s->nm->tmp_dir[0] ? s->nm->tmp_dir : NULL;
+    NmFile nf;
+    NMBinHeader saved_nodes = s->nodes.hdr;
+    NMBinHeader saved_edges = s->edges.hdr;
+
+    if (nm_routing_load(s->nm, "nodes.bin", &nf, tmpdir) != 0) goto fail;
+    if (nm_wrap_to_nmbin_mmap(&nf, NMBIN_KIND_NODES, SK_NODE_BYTES,
+                              tmpdir, &s->nodes) != 0) {
+        if (nf.mapped && nf.mmap_base) sk_munmap(nf.mmap_base, nf.mapped_len);
+        else free(nf.data);
+        goto fail;
+    }
+    if (nm_routing_load(s->nm, "edges.bin", &nf, tmpdir) != 0) goto fail;
+    if (nm_wrap_to_nmbin_mmap(&nf, NMBIN_KIND_EDGES, SK_EDGE_BYTES,
+                              tmpdir, &s->edges) != 0) {
+        if (nf.mapped && nf.mmap_base) sk_munmap(nf.mmap_base, nf.mapped_len);
+        else free(nf.data);
+        goto fail;
+    }
+
+    s->has_restr = 0;
+    if (nm_routing_load(s->nm, "restrictions.bin", &nf, tmpdir) == 0) {
+        if (nm_wrap_to_nmbin(&nf, NMBIN_KIND_RESTRICTIONS, 8, &s->restrictions) == 0)
+            s->has_restr = 1;
+        else {
+            if (nf.mapped && nf.mmap_base) sk_munmap(nf.mmap_base, nf.mapped_len);
+            else free(nf.data);
+        }
+    }
+
     s->has_lanes = 0;
-    if (lanes && lanes->data && lane_names && lane_names->data) {
-        if (nm_wrap_to_nmbin((NmFile *)lanes, NMBIN_KIND_LANES, 4, &s->lanes) == 0) {
-            NmFile lnf;
-            memset(&lnf, 0, sizeof(lnf));
-            lnf.data = lane_names->data;
-            lnf.size = lane_names->size;
+    if (nm_routing_load(s->nm, "lanes.bin", &nf, tmpdir) == 0 &&
+        nm_wrap_to_nmbin(&nf, NMBIN_KIND_LANES, 4, &s->lanes) == 0) {
+        NmFile lnf;
+        memset(&lnf, 0, sizeof(lnf));
+        if (nm_routing_load(s->nm, "lane_names.bin", &lnf, tmpdir) == 0) {
             NMBinFile lnb;
             if (nm_wrap_to_nmbin(&lnf, NMBIN_KIND_NAMES, 1, &lnb) == 0) {
                 if (name_pool_open_mem(&s->lnp, lnb.data, lnb.data_len) == 0)
                     s->has_lanes = 1;
                 nmbin_close(&lnb);
             } else {
-                free(lnf.data);   /* wrap 失败时没接管所有权 */
+                if (lnf.mapped && lnf.mmap_base) sk_munmap(lnf.mmap_base, lnf.mapped_len);
+                else free(lnf.data);
             }
-            ((NmFile *)lane_names)->data = NULL;
-            ((NmFile *)lane_names)->size = 0;
         }
+    } else if (nf.data || nf.mapped) {
+        if (nf.mapped && nf.mmap_base) sk_munmap(nf.mmap_base, nf.mapped_len);
+        else free(nf.data);
     }
 
-    /* 2d：路名池 names.bin（在 disp 段，按需解压一次）。
-     * names.bin 本身是 NAVMBIN，payload 也可能 zstd；直接拿文件字节调
-     * name_pool_open_mem 会把压缩帧当 count/off 解析 ⇒ 路名池永远打不开。 */
+    /* 路名池（disp 段）：NAVMIN payload 可能 zstd，必须先解包再给 NamePool。 */
     {
         uint8_t *names_buf = NULL; uint32_t names_sz = 0;
-        if (nm_disp_decompress(nm, "names.bin", &names_buf, &names_sz) == 0) {
-            NmFile nf;
-            memset(&nf, 0, sizeof(nf));
-            nf.data = names_buf;
-            nf.size = names_sz;
+        if (nm_disp_decompress(s->nm, "names.bin", &names_buf, &names_sz) == 0) {
+            NmFile nnf;
+            memset(&nnf, 0, sizeof(nnf));
+            nnf.data = names_buf;
+            nnf.size = names_sz;
             NMBinFile nb;
-            if (nm_wrap_to_nmbin(&nf, NMBIN_KIND_NAMES, 1, &nb) == 0) {
-                if (name_pool_open_mem(&s->np, nb.data, nb.data_len) != 0) {
+            if (nm_wrap_to_nmbin(&nnf, NMBIN_KIND_NAMES, 1, &nb) == 0) {
+                if (name_pool_open_mem(&s->np, nb.data, nb.data_len) != 0)
                     fprintf(stderr, "图集: %s 无路名池（不画路名标注）\n", s->name);
-                }
                 nmbin_close(&nb);
             } else {
                 free(names_buf);
@@ -588,12 +623,7 @@ static int src_open_from_nm(MapSrc *s, const char *nm_path)
         }
     }
 
-    /* 2e：edge tiles（tiles.bin + edgelist.bin）—— 路由吸附依赖
-     * tile_prov_count / mapset_query_tile 用 s->tiles 找 Z14 瓦片内节点。
-     * 注意：nm_pack 把 tiles/edgelist 归 disp 段（不是 routing），按需解压；
-     * 文件 payload 自身还可能带 NMBIN_FLAG_ZSTD，必须走 nm_disp_load_nmbin
-     * 解内层，不能直接把 tbuf+512 当记录区（以前这里把 zstd 帧当网格参数，
-     * tiles_index_ok 必败 ⇒ has_tiles=0 ⇒ coverage 报 UNKNOWN）。 */
+    /* edge tiles（disp 段）：吸附 / coverage / 重复省检测都依赖，随省一起解开。 */
     s->has_tiles = 0;
     memset(&s->tiles, 0, sizeof(s->tiles));
     memset(&s->edgelist, 0, sizeof(s->edgelist));
@@ -601,8 +631,8 @@ static int src_open_from_nm(MapSrc *s, const char *nm_path)
         NMBinFile tnb, enb;
         memset(&tnb, 0, sizeof(tnb));
         memset(&enb, 0, sizeof(enb));
-        if (nm_disp_load_nmbin(nm, "tiles.bin", &tnb) == 0) {
-            if (nm_disp_load_nmbin(nm, "edgelist.bin", &enb) == 0) {
+        if (nm_disp_load_nmbin(s->nm, "tiles.bin", &tnb) == 0) {
+            if (nm_disp_load_nmbin(s->nm, "edgelist.bin", &enb) == 0) {
                 s->tiles = tnb;
                 s->edgelist = enb;
                 if (tiles_index_ok(&s->tiles)) {
@@ -619,50 +649,56 @@ static int src_open_from_nm(MapSrc *s, const char *nm_path)
         }
     }
 
-    /* 2e：rev.bin 预解压（路由反向索引用，跳过 rev_build_mem 的 300ms 构建） */
+    /* rev.bin：路由反向索引优先用现成表，省去 rev_build_mem 的几百 ms。 */
     s->nm_rev_buf = NULL;
     s->nm_rev_buf_len = 0;
-    {
-        const NmFile *rev = nm_routing_find(nm, "rev.bin");
-        if (rev && rev->data) {
-            if (rev->mapped) {
-                /* 2026-12-08：大 rev.bin 在 nm_open 走临时文件 + mmap；
-                 * rev_load_mem/rev_free 约定缓冲区是 malloc 的，直接移交
-                 * mmap 基址会在 src_close/rev_free 里 free 出无效指针。
-                 * 这里复制一份 malloc 缓冲，再解掉原映射。 */
-                uint8_t *copy = malloc(rev->size ? rev->size : 1);
-                if (copy) {
-                    memcpy(copy, rev->data, rev->size);
-                    s->nm_rev_buf = copy;
-                    s->nm_rev_buf_len = rev->size;
-                }
-                sk_munmap(rev->mmap_base, rev->mapped_len);
-                ((NmFile *)rev)->mapped = 0;
-                ((NmFile *)rev)->mmap_base = NULL;
-                ((NmFile *)rev)->mapped_len = 0;
-            } else {
-                s->nm_rev_buf = rev->data;
-                s->nm_rev_buf_len = rev->size;
+    if (nm_routing_load(s->nm, "rev.bin", &nf, tmpdir) == 0) {
+        if (nf.mapped) {
+            uint8_t *copy = malloc(nf.size ? nf.size : 1);
+            if (copy) {
+                memcpy(copy, nf.data, nf.size);
+                s->nm_rev_buf = copy;
+                s->nm_rev_buf_len = nf.size;
             }
-            /* 所有权已转移，避免 nm_close 重复 free */
-            ((NmFile *)rev)->data = NULL;
-            ((NmFile *)rev)->size = 0;
+            sk_munmap(nf.mmap_base, nf.mapped_len);
+        } else {
+            s->nm_rev_buf = nf.data;
+            s->nm_rev_buf_len = nf.size;
         }
     }
 
-    /* 2b：disp 段——先置 s->nm，再调 disp_open() 从 disp.idx 解压网格参数 */
-    s->nm = nm;
-    s->has_disp_tiles = 0;
-    s->has_features = 0;
-    /* has_tiles 已由上面 edge tiles 逻辑设置，不在这里重置 */
-    if (disp_open(s) != 0) {
-        /* disp.idx 解析失败：无 tile 模式（后续回退整省） */
-        s->has_disp_tiles = 0;
-    }
-
-    printf("图集: %s 从 .nm 加载（%u routing / %u disp / %u contour, tiles=%d）\n",
-           s->name, nm->n_routing, nm->n_disp, nm->n_contour, s->has_disp_tiles);
+    /* rec_count 已在元数据阶段读到；wrap 后的头应当一致，保留原值防坏包改数。 */
+    s->nodes.hdr.rec_count = saved_nodes.rec_count;
+    s->edges.hdr.rec_count = saved_edges.rec_count;
     return 0;
+
+fail:
+    nmbin_close(&s->nodes);
+    nmbin_close(&s->edges);
+    nmbin_close(&s->restrictions);
+    nmbin_close(&s->lanes);
+    name_pool_close(&s->lnp);
+    if (s->has_tiles) {
+        nmbin_close(&s->tiles);
+        nmbin_close(&s->edgelist);
+    }
+    name_pool_close(&s->np);
+    memset(&s->nodes, 0, sizeof(s->nodes));
+    memset(&s->edges, 0, sizeof(s->edges));
+    memset(&s->restrictions, 0, sizeof(s->restrictions));
+    memset(&s->lanes, 0, sizeof(s->lanes));
+    memset(&s->lnp, 0, sizeof(s->lnp));
+    memset(&s->tiles, 0, sizeof(s->tiles));
+    memset(&s->edgelist, 0, sizeof(s->edgelist));
+    memset(&s->np, 0, sizeof(s->np));
+    s->nodes.hdr = saved_nodes;
+    s->edges.hdr = saved_edges;
+    s->has_restr = 0;
+    s->has_lanes = 0;
+    s->has_tiles = 0;
+    s->nm_rev_buf = NULL;
+    s->nm_rev_buf_len = 0;
+    return -1;
 }
 
 static int src_open_files(MapSrc *s)
@@ -677,6 +713,11 @@ static int src_open_files(MapSrc *s)
     if (s->dmap_inflight) return -1;
     s->dmap_failed    = 0;   /* 重载 = 重新尝试解码（清掉失败标记） */
     s->unload_pending = 0;
+
+    /* .nm 省：routing 大文件按省延迟到这一刻才解压。
+     * 不能走下面的目录式 nmbin_open——纯 .nm 分发目录没有 nodes.bin。 */
+    if (s->nm) return src_load_routing(s);
+
     char p[4096];
     char err[256];
 
@@ -1099,7 +1140,9 @@ static int mapset_add_from_nm(MapSet *ms, const char *nm_path, const char *name)
     s->dup_of = -1;
     snprintf(s->name, sizeof(s->name), "%s", name);
     if (src_open_from_nm(s, nm_path) != 0) return -1;
-    s->loaded = 1;
+    /* .nm 元数据已经就绪（bbox/索引/名字池），但 routing 大文件仍不解压。
+     * loaded=0：首次 mapset_set_view / mapset_ensure_loaded 才触发 src_open_files。 */
+    s->loaded = 0;
 
     if (ms->n == 0) {
         memcpy(ms->bbox, s->bbox, sizeof(ms->bbox));
@@ -1152,6 +1195,14 @@ static int mapset_load_from_index(MapSet *ms, const char *graph_dir,
     return ok;
 }
 
+static int mapset_has_nm(const MapSet *ms)
+{
+    if (!ms) return 0;
+    for (int i = 0; i < ms->n; i++)
+        if (ms->srcs[i].nm) return 1;
+    return 0;
+}
+
 int mapset_load(MapSet *ms, const char *graph_dir)
 {
     memset(ms, 0, sizeof(*ms));
@@ -1177,7 +1228,7 @@ int mapset_load(MapSet *ms, const char *graph_dir)
             fprintf(stderr, "图集: %s 加载失败\n", graph_dir);
             return -1;
         }
-        detect_duplicates(ms);
+        /* .nm 的 tiles/edgelist 尚未解压，重复省检测推迟到 preload_all。 */
         return 0;
     }
 
@@ -1187,7 +1238,6 @@ int mapset_load(MapSet *ms, const char *graph_dir)
     if (sk_path_join(ip, sizeof(ip), graph_dir, "nm_index.txt") == 0 &&
         sk_file_exists(ip)) {
         if (mapset_load_from_index(ms, graph_dir, ip) > 0) {
-            detect_duplicates(ms);
             printf("图集: 共 %d 个省（清单）\n", ms->n);
             return 0;
         }
@@ -1283,7 +1333,7 @@ int mapset_load(MapSet *ms, const char *graph_dir)
         return -1;
     }
     printf("图集: 共 %d 个省\n", ms->n);
-    detect_duplicates(ms);
+    if (!mapset_has_nm(ms)) detect_duplicates(ms);
     return 0;
 }
 
@@ -1383,12 +1433,19 @@ void mapset_set_view_prefetch(MapSet *ms, const int32_t vb[4],
         } else if (ov) {
             /* 视口回来了：取消上一帧记下的"待卸"（那时欠的是别人的账）。 */
             s->unload_pending = 0;
-        } else if (s->loaded && !s->unload_pending) {
+        } else if (s->loaded && !s->unload_pending && !ms->routing_pin) {
             /* ★ 只有真的卸掉了才改 loaded（2026-11-16）：解码在途时 src_unload
              *   返回 0，loaded 必须保持 1——文件确实还映射着，谎报 0 会让下一次
              *   视口进省重复 mmap 并拆掉 worker 依赖的 pin。推迟的账由
-             *   mapset_publish_display 在解码结束时结算。 */
-            if (src_unload(s)) s->loaded = 0;
+             *   mapset_publish_display 在解码结束时结算。
+             *   .nm 省 routing 只解一次、不再卸载：rev.bin 缓冲区所有权会被
+             *   RevIdx 接管，重复 load 会踩双重释放；这里只丢显示层拼接缓冲。 */
+            if (s->nm) {
+                src_free_disp(s);
+                s->has_features = 0;
+            } else if (src_unload(s)) {
+                s->loaded = 0;
+            }
         }
         /* PBF 显示层：视口进省 ⇒ 后台线程异步解码（见 dmap_worker）。
          * 不再在主线程同步解码（旧逻辑会阻塞渲染 0.6~4.4s）。解码完成前
@@ -1452,6 +1509,26 @@ void mapset_ensure_loaded(MapSet *ms, int prov)
     MapSrc *s = &ms->srcs[prov];
     if (!s->loaded)
         s->loaded = (src_open_files(s) == 0);
+}
+
+void mapset_routing_pin(MapSet *ms)
+{
+    if (ms) ms->routing_pin = 1;
+}
+
+void mapset_preload_all(MapSet *ms)
+{
+    if (!ms) return;
+    /* 钉住所有省：worker 解压期间 UI 的 set_view 不能把它们卸掉。
+     * 一旦解开就保持常驻，下次算路不再重复付解压成本。 */
+    ms->routing_pin = 1;
+    for (int i = 0; i < ms->n; i++) {
+        MapSrc *s = &ms->srcs[i];
+        if (!s->loaded) s->loaded = (src_open_files(s) == 0);
+    }
+    /* .nm 加载期没解 tiles/edgelist，重复省检测必须等这里全部就绪再做；
+     * 目录图集在 mapset_load 已做过，这里重复调用结果相同（幂等）。 */
+    detect_duplicates(ms);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1575,7 +1652,14 @@ static void mapset_publish_display(MapSet *ms)
        view_last 是上一帧的展开视口。若这帧其实又滚回来了，最坏是多一次
        unload→下帧 src_open_files 重开，状态仍然一致（不会悬垂）。 */
     if (s->unload_pending && !bbox_overlap(s->bbox, ms->view_last)) {
-        if (src_unload(s)) s->loaded = 0;
+        s->unload_pending = 0;
+        if (s->nm) {
+            /* .nm routing 常驻，只结算显示层（理由见 mapset_set_view）。 */
+            src_free_disp(s);
+            s->has_features = 0;
+        } else if (src_unload(s)) {
+            s->loaded = 0;
+        }
     }
 }
 

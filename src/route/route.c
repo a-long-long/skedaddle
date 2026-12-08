@@ -67,6 +67,9 @@ Router *router_create(const MapSet *ms, const RouteOpts *opt)
     Router *r = calloc(1, sizeof(Router));
     if (!r) return NULL;
     r->ms = ms;
+    /* .nm 按省 lazy：算路首次需要所有省同时可读（跨省缝合 + A*）。
+     * 这里一次性解开尚未加载的省并钉住；浏览阶段仍只解压视口内省份。 */
+    mapset_preload_all((MapSet *)ms);
     /* lm.bin 是**可选的加速表**：没有/版本不对就退回纯直线启发式，不算错误。
        ★ 必须在 w 兜底之前加载 —— w 的默认值取决于有没有这张表（见下）。 */
     r->lm_tc[0] = (size_t)-1;

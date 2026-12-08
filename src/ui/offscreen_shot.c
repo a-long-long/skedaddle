@@ -381,7 +381,7 @@ int offscreen_shot_main(int argc, char **argv)
         } else {
             MapSrc *s = &a.ms.srcs[prov];
             s->pbf_display_mode = 1;
-            s->loaded = 1;
+            mapset_ensure_loaded(&a.ms, prov);   /* .nm lazy：先解开该省再伪造进度 */
             s->has_features = 0;          /* 显示层"还没好" */
             s->dmap_inflight = 1;
             s->dmap_progress = dmap_demo_pct;

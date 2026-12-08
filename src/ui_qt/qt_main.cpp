@@ -468,7 +468,9 @@ int main(int argc, char **argv)
         if (prov < 0) fprintf(stderr, "提示: 找不到省份 %s 供 --dmap-demo\n", dmap_demo);
         else {
             MapSrc *s = &a.ms.srcs[prov];
-            s->pbf_display_mode = 1; s->loaded = 1; s->has_features = 0;
+            s->pbf_display_mode = 1;
+            mapset_ensure_loaded(&a.ms, prov);   /* .nm lazy：真正解开该省再伪造进度 */
+            s->has_features = 0;
             s->dmap_inflight = 1; s->dmap_progress = dmap_demo_pct;
             a.view.lat = ((double)s->bbox[0] + s->bbox[2]) / 2e7;
             a.view.lon = ((double)s->bbox[1] + s->bbox[3]) / 2e7;

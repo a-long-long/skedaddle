@@ -102,6 +102,10 @@ typedef struct {
     MapSrc *srcs;
     int     n, cap;
     int32_t bbox[4];       /* 全体省份的并集（e7） */
+    /* .nm 按省 lazy：首次算路后把所有省 routing 解开并常驻。
+     * set_view 见到 routing_pin=1 就不再卸载，保证跨省 A* 不会读到
+     * loaded=0 的省；浏览阶段（未算路）仍只加载视口内省份。 */
+    int     routing_pin;
     /* ---- PBF 显示层按需解码 + LRU ----
      * pbf_dir：各省原始 PBF 所在目录（形如 sources/，内含 <省名>.osm.pbf）。
      * 为空则禁用 PBF 模式（显示层改由 disp tile 拼接提供）。 */
@@ -184,6 +188,14 @@ void mapset_prefetch_bbox(const int32_t vb[4], const MapPrefetch *pf,
 
 /* 按省下标确保该省已加载（maneuver/snap 访问特定省前调用，避免卸载后悬垂访问）。 */
 void mapset_ensure_loaded(MapSet *ms, int prov);
+
+/* .nm 按省 lazy：首次算路前把所有省 routing 解开，并置 routing_pin 让
+ * set_view 之后不再卸载（跨省 A* 需要所有省同时可读）。重复调用是空操作。 */
+void mapset_preload_all(MapSet *ms);
+
+/* 只置 routing_pin，不立即解压：算路请求在主线程拍快照时先钉住省份，
+ * 防止 worker 解压期间 UI 的 set_view 把省卸掉。 */
+void mapset_routing_pin(MapSet *ms);
 
 /* 设置 PBF 显示层模式：pbf_dir 形如 "sources"（内含 <省名>.osm.pbf）。
  * 返回 0 = 成功；-1 = 目录不可用（调用方应继续用 disp tile 模式）。 */

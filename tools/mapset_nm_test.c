@@ -20,6 +20,9 @@ int main(int argc, char **argv)
         return 1;
     }
 
+    /* .nm 现在按省 lazy：load 只取元数据，这里显式解开所有省再做原有断言。 */
+    mapset_preload_all(&ms);
+
     printf("加载省数: %d\n", ms.n);
     for (int i = 0; i < ms.n; i++) {
         const MapSrc *s = &ms.srcs[i];
@@ -32,7 +35,7 @@ int main(int argc, char **argv)
                s->bbox[0], s->bbox[1], s->bbox[2], s->bbox[3]);
         printf("       nm=%s (routing=%d disp=%d contour=%d)\n",
                s->nm ? "yes" : "no",
-               s->nm ? s->nm->n_routing : 0,
+               s->nm ? s->nm->n_routing_toc : 0,
                s->nm ? s->nm->n_disp : 0,
                s->nm ? s->nm->n_contour : 0);
     }

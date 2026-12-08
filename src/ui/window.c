@@ -281,16 +281,18 @@ int app_init(App *a, const char *graph_dir, int w, int h,
     /* 初始中心：单省用省里第一个节点（沿用旧行为）；多省用全省并集
        bbox 的中心，并把缩放拉远到能一眼看到整组省 */
     double clat = 39.9, clon = 116.4, czoom = 12.0;
-    if (a->ms.n == 1 && a->ms.srcs[0].nodes.hdr.rec_count) {
+    if (a->ms.n == 1 && a->ms.srcs[0].nodes.data &&
+        a->ms.srcs[0].nodes.hdr.rec_count) {
         const uint8_t *r = a->ms.srcs[0].nodes.data;
         clat = sk_get_i32(r + NF_LAT) / 1e7;
         clon = sk_get_i32(r + NF_LON) / 1e7;
-    } else if (a->ms.n > 1) {
+    } else if (a->ms.n > 0) {
         /* ★ 用 64 位算：两个 e7 经度相加（10.5 亿 + 12.6 亿）会溢出 int32，
-           中心被算到西经去（实测 -98.9°，图上自然什么都没有） */
+           中心被算到西经去（实测 -98.9°，图上自然什么都没有）。
+           .nm lazy 下 load 后 nodes.data 还没有，单省也走 bbox 中心。 */
         clat = ((int64_t)a->ms.bbox[0] + a->ms.bbox[2]) / 2 / 1e7;
         clon = ((int64_t)a->ms.bbox[1] + a->ms.bbox[3]) / 2 / 1e7;
-        czoom = 9.0;
+        czoom = (a->ms.n > 1) ? 9.0 : 12.0;
     }
     /* 记住上次退出时的位置（首次运行无 view_* 键则保留上面的图集中心） */
     if (a->cfg && settings_has(a->cfg, "view_lat")) {
@@ -811,6 +813,10 @@ static void nav_worker(void *ud)
 void nav_request(App *a)
 {
     if (!a->pick_a.have || !a->pick_b.have) return;
+
+    /* 主线程先钉住省份：worker 里 router_create 要按省 lazy 解压所有省，
+     * 期间 UI 的 set_view 不能把它们卸掉（.nm rev 缓冲区所有权也只转一次）。 */
+    mapset_routing_pin(&a->ms);
 
     /* ① 在**主线程**拍快照：pick_a、via[]、n_via、pref_* 只有主线程写，这里是
      *    唯一的读点，拷贝期间的"撕裂"只可能来自它自己（不可能重入）。
