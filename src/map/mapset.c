@@ -508,10 +508,9 @@ static int src_open_from_nm(MapSrc *s, const char *nm_path)
      * ★ 按需加载：nodes/edges 是最大的两个文件（beijing 121+51MB），
      *   写临时文件 + mmap 让 OS 自动换页，不常驻物理内存。
      *   其余小文件（restrictions/lanes/contour）走 malloc copy。 */
-    const char *tmpdir = getenv("SKEDADDLE_TMPDIR");
-    if (!tmpdir) tmpdir = getenv("TEMP");       /* Windows */
-    if (!tmpdir) tmpdir = getenv("TMPDIR");     /* Linux */
-    if (!tmpdir) tmpdir = "/tmp";               /* 兜底 */
+    /* 用 nm_open 给本省建的唯一临时目录：多省同时加载时不能共用
+     * /tmp/nm_nodes.bin.payload（后开的省会截断先开省的 mmap → SIGBUS）。 */
+    const char *tmpdir = nm->tmp_dir[0] ? nm->tmp_dir : NULL;
     nm_wrap_to_nmbin_mmap((NmFile *)nodes, NMBIN_KIND_NODES, SK_NODE_BYTES,
                            tmpdir, &s->nodes);
     nm_wrap_to_nmbin_mmap((NmFile *)edges, NMBIN_KIND_EDGES, SK_EDGE_BYTES,
@@ -542,30 +541,48 @@ static int src_open_from_nm(MapSrc *s, const char *nm_path)
     }
 
     /* 2d：lanes / lane_names（.nm 里 lanes.bin 是 u32 转向串 id 数组）
-     * lane_names.bin 是 NamePool 格式——用 name_pool_open_mem 从内存 buffer 解析 */
+     * lane_names.bin 是 NAVMBIN 包裹的 NamePool；其 payload 还可能带
+     * NMBIN_FLAG_ZSTD，必须先 nm_wrap_to_nmbin 解内层再交给 NamePool。 */
     s->has_lanes = 0;
     if (lanes && lanes->data && lane_names && lane_names->data) {
         if (nm_wrap_to_nmbin((NmFile *)lanes, NMBIN_KIND_LANES, 4, &s->lanes) == 0) {
-            /* lane_names：NamePool 从解压 buffer 解析（内部 memcpy 走 off/blob），
-             * 之后 NmFile.data 已置 NULL（nm_wrap 接管模式）——但 lane_names 没 wrap，
-             * 所以这里手动 free 它的解压 buffer。 */
-            if (name_pool_open_mem(&s->lnp, lane_names->data, lane_names->size) == 0) {
-                s->has_lanes = 1;
+            NmFile lnf;
+            memset(&lnf, 0, sizeof(lnf));
+            lnf.data = lane_names->data;
+            lnf.size = lane_names->size;
+            NMBinFile lnb;
+            if (nm_wrap_to_nmbin(&lnf, NMBIN_KIND_NAMES, 1, &lnb) == 0) {
+                if (name_pool_open_mem(&s->lnp, lnb.data, lnb.data_len) == 0)
+                    s->has_lanes = 1;
+                nmbin_close(&lnb);
+            } else {
+                free(lnf.data);   /* wrap 失败时没接管所有权 */
             }
-            free(lane_names->data);
             ((NmFile *)lane_names)->data = NULL;
             ((NmFile *)lane_names)->size = 0;
         }
     }
 
-    /* 2d：路名池 names.bin（在 disp 段，按需解压一次） */
+    /* 2d：路名池 names.bin（在 disp 段，按需解压一次）。
+     * names.bin 本身是 NAVMBIN，payload 也可能 zstd；直接拿文件字节调
+     * name_pool_open_mem 会把压缩帧当 count/off 解析 ⇒ 路名池永远打不开。 */
     {
         uint8_t *names_buf = NULL; uint32_t names_sz = 0;
         if (nm_disp_decompress(nm, "names.bin", &names_buf, &names_sz) == 0) {
-            if (name_pool_open_mem(&s->np, names_buf, names_sz) != 0) {
-                fprintf(stderr, "图集: %s 无路名池（不画路名标注）\n", s->name);
+            NmFile nf;
+            memset(&nf, 0, sizeof(nf));
+            nf.data = names_buf;
+            nf.size = names_sz;
+            NMBinFile nb;
+            if (nm_wrap_to_nmbin(&nf, NMBIN_KIND_NAMES, 1, &nb) == 0) {
+                if (name_pool_open_mem(&s->np, nb.data, nb.data_len) != 0) {
+                    fprintf(stderr, "图集: %s 无路名池（不画路名标注）\n", s->name);
+                }
+                nmbin_close(&nb);
+            } else {
+                free(names_buf);
+                fprintf(stderr, "图集: %s names.bin 解包失败（不画路名标注）\n", s->name);
             }
-            free(names_buf);
         } else {
             fprintf(stderr, "图集: %s disp 段无 names.bin（不画路名标注）\n", s->name);
         }

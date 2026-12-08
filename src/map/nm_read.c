@@ -12,6 +12,7 @@
 #include "nm_read.h"
 #include "nm_crc32.h"
 #include "../utils/mem.h"
+#include "../utils/plat.h"   /* sk_mkdir_p / sk_rmtree / sk_get_pid */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -525,10 +526,27 @@ int nm_open(const char *path, NmMap *out, char *err, size_t err_sz)
     if (!tmpdir) tmpdir = getenv("TEMP");
     if (!tmpdir) tmpdir = getenv("TMPDIR");
     if (!tmpdir) tmpdir = "/tmp";
+
+    /* ★ 每个 .nm 一个唯一临时子目录。原先所有省共用
+     *   /tmp/nm_nodes.bin.payload：加载第二个省时 fopen("wb") 截断同一文件，
+     *   第一个省仍映射着它 ⇒ 访问超出新 EOF 的页直接 SIGBUS。
+     *   用 pid + NmMap 地址区分，避免并发加载/同进程重开互相踩。 */
+    const char *base = strrchr(path, '/');
+    if (!base) base = strrchr(path, '\\');
+    base = base ? base + 1 : path;
+    int n = snprintf(out->tmp_dir, sizeof(out->tmp_dir),
+                     "%s/skedaddle_nm_%d_%llx_%s", tmpdir,
+                     sk_get_pid(), (unsigned long long)(uintptr_t)out, base);
+    if (n < 0 || (size_t)n >= sizeof(out->tmp_dir) ||
+        sk_mkdir_p(out->tmp_dir) != 0) {
+        out->tmp_dir[0] = 0;   /* 建不了就退回 malloc，不让临时文件互相踩 */
+    }
     /* 默认阈值：1MB 以上走 mmap 路径 */
     uint32_t threshold = 1u * 1024 * 1024;
 
-    int rc = nm_open_v3(fp, hdr, flen, out, tmpdir, threshold, err, err_sz);
+    int rc = nm_open_v3(fp, hdr, flen, out,
+                        out->tmp_dir[0] ? out->tmp_dir : NULL,
+                        threshold, err, err_sz);
     fclose(fp);
     if (rc != 0) nm_close(out);
     return rc;
@@ -632,6 +650,14 @@ void nm_close(NmMap *m)
     free(m->disp_toc);
     m->disp_toc = NULL;
     /* 整文件 mmap 已移除：m->mmap / m->mmap_sz 字段删除，不再 sk_munmap */
+
+    /* 清理本次打开专用的临时目录。POSIX 上即使还有 NMBinFile 映射着
+     * 这里的 payload 文件，unlink 也不会让映射失效（Windows 删不掉则
+     * 留给系统临时目录清理），不会引入 SIGBUS。 */
+    if (m->tmp_dir[0]) {
+        sk_rmtree(m->tmp_dir);
+        m->tmp_dir[0] = 0;
+    }
 }
 
 /* 2a：把 NmFile 内存块包装成 NMBinFile（mapped=0, malloc 模式）

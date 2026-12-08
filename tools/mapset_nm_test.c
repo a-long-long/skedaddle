@@ -88,7 +88,9 @@ int main(int argc, char **argv)
     }
 
     /* 抽查第一个节点的坐标（验证 nodes.data 可用） */
-    uint32_t first_to = 0;   /* 首节点首条出边的目标：路由断言用真实可达邻居 */
+    uint32_t first_to = 0;   /* 首个有出边节点的首条出边目标 */
+    uint32_t from_node = 0;
+    int have_edge = 0;
     if (ms.n > 0 && ms.srcs[0].nodes.data) {
         const MapSrc *s = &ms.srcs[0];
         const uint8_t *nd = s->nodes.data;
@@ -98,13 +100,30 @@ int main(int argc, char **argv)
         uint16_t ec = *(const uint16_t *)(nd + 12);
         printf("首节点: lat=%.7f lon=%.7f edge_begin=%u edge_count=%u\n",
                lat / 1e7, lon / 1e7, eb, ec);
-        /* 抽查首条出边 EF_TO */
-        if (ec > 0 && s->edges.data) {
-            const uint8_t *er = s->edges.data + eb * 18;
-            uint32_t to = *(const uint32_t *)(er + 0);
-            uint32_t dist = *(const uint32_t *)(er + 4);
-            first_to = to;
-            printf("  首出边: to=%u dist_cm=%u\n", to, dist);
+        /* node0 在省界/孤立点上常常 edge_count=0（每省数据不同），
+         * 扫描到第一个真正有出边的节点再做路由断言。 */
+        if (s->edges.data && s->nodes.hdr.rec_count > 0) {
+            uint64_t nrec = s->nodes.hdr.rec_count;
+            uint32_t nrs = s->nodes.hdr.rec_size ? s->nodes.hdr.rec_size : 20;
+            for (uint64_t i = 0; i < nrec; i++) {
+                const uint8_t *p = s->nodes.data + (size_t)i * nrs;
+                uint32_t ebi = *(const uint32_t *)(p + 8);
+                uint16_t eci = *(const uint16_t *)(p + 12);
+                if (eci == 0 || (uint64_t)ebi + eci > s->edges.hdr.rec_count)
+                    continue;
+                const uint8_t *er = s->edges.data + (size_t)ebi * 18;
+                uint32_t to = *(const uint32_t *)(er + 0);
+                uint32_t dist = *(const uint32_t *)(er + 4);
+                if (to == (uint32_t)i) continue;   /* 自环不能做距离断言 */
+                from_node = (uint32_t)i;
+                first_to  = to;
+                have_edge = 1;
+                printf("首个有出边节点: node%llu edge_begin=%u edge_count=%u\n",
+                       (unsigned long long)i, ebi, eci);
+                printf("  首出边: to=%u dist_cm=%u\n", to, dist);
+                break;
+            }
+            if (!have_edge) printf("  (全图找不到有出边的节点)\n");
         }
         /* 抽查 tiles 网格参数 */
         if (s->tiles.data) {
@@ -161,9 +180,12 @@ int main(int argc, char **argv)
         printf("\n");
     }
 
-    /* 2b：调 mapset_set_view 触发 disp tile 按需解压 */
-    printf("--- 调 mapset_set_view（北京视口） ---\n");
-    int32_t vb[4] = { 395000000, 1160000000, 405000000, 1170000000 };  /* s w n e */
+    /* 2b：调 mapset_set_view 触发 disp tile 按需解压。
+     * 视口必须落在被测省内：视口外的省会被卸载 routing，后续一跳路由断言
+     * 会因 rec_count=0 直接失败（以前只测北京，硬编码北京视口没暴露）。 */
+    printf("--- 调 mapset_set_view（省内视口） ---\n");
+    int32_t vb[4] = { ms.srcs[0].bbox[0], ms.srcs[0].bbox[1],
+                      ms.srcs[0].bbox[2], ms.srcs[0].bbox[3] };  /* s w n e */
     mapset_set_view(&ms, vb);
     printf("set_view 后:\n");
     for (int i = 0; i < ms.n; i++) {
@@ -238,21 +260,27 @@ int main(int argc, char **argv)
                 printf("[%u/%u %.0fm] ", B[i].prov, B[i].node, DB[i]);
             printf("\n");
 
-            /* 验证路由引擎：node0 → 首节点首出边邻居（真实一跳，必然可达）。
-             * 原硬编码 node1484006 会随数据漂移成不可达目标：plan 跑完一遍全图
-             * 松弛才返回 rc=-1，却因为没人断言 ok 而"绿着"。 */
-            RouteResult rr;
-            RNode from = { 0, 0 };
-            RNode to = { 0, first_to ? first_to : 1484006u };
-            int prc = router_plan(r, from, to, &rr);
-            printf("路由引擎验证: plan(node0→%u) rc=%d ok=%d", to.node, prc, rr.ok);
-            if (rr.ok) printf("  %.1f 米 / %u 点", rr.total_m, rr.n);
-            printf("\n");
-            if (prc != 0 || !rr.ok || rr.total_m <= 0) {
-                fprintf(stderr, "✗ 路由断言失败：首节点→首出边邻居应可达且距离>0\n");
+            /* 验证路由引擎：首个有出边节点 → 它的首出边邻居（真实一跳）。
+             * 原硬编码目标会随数据漂移成不可达：plan 跑完一遍全图松弛才返回
+             * rc=-1，却因为没人断言 ok 而"绿着"。 */
+            if (!have_edge) {
+                fprintf(stderr, "✗ 路由断言失败：找不到有出边的节点\n");
                 route_fail = 1;
+            } else {
+                RouteResult rr;
+                RNode from = { 0, from_node };
+                RNode to = { 0, first_to };
+                int prc = router_plan(r, from, to, &rr);
+                printf("路由引擎验证: plan(node%u→node%u) rc=%d ok=%d",
+                       from.node, to.node, prc, rr.ok);
+                if (rr.ok) printf("  %.1f 米 / %u 点", rr.total_m, rr.n);
+                printf("\n");
+                if (prc != 0 || !rr.ok || rr.total_m <= 0) {
+                    fprintf(stderr, "✗ 路由断言失败：首出边一跳应可达且距离>0\n");
+                    route_fail = 1;
+                }
+                route_result_free(&rr);
             }
-            route_result_free(&rr);
             router_destroy(r);
         } else {
             fprintf(stderr, "✗ router_create 失败\n");

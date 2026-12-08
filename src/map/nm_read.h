@@ -73,6 +73,10 @@ typedef struct {
     /* 内部：.nm 文件路径（按需 fopen/fseek/fread 读段，不再整文件 mmap） */
     char    nm_path[4096];
     size_t  flen;            /* 文件总大小（fseek 用） */
+    /* 本次打开专用的临时目录：多省 .nm 同时加载时，payload 临时文件
+     * 不能共用 /tmp/nm_nodes.bin.payload（后开的省会截断先开省的 mmap
+     * → SIGBUS）。nm_open 建唯一子目录，nm_close 递归清理。 */
+    char    tmp_dir[4096];
 } NmMap;
 
 /* 打开 .nm 文件，解压 routing 段。
