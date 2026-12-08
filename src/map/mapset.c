@@ -8,6 +8,7 @@
 
 #include "map/coordkey.h"
 #include "utils/geo.h"
+#include "utils/mem.h"       /* sk_munmap：.nm 大 rev.bin 的 mmap 释放 */
 #include "utils/plat.h"
 #include "utils/sqlite_mem.h"
 #include <sqlite3.h>
@@ -630,8 +631,25 @@ static int src_open_from_nm(MapSrc *s, const char *nm_path)
     {
         const NmFile *rev = nm_routing_find(nm, "rev.bin");
         if (rev && rev->data) {
-            s->nm_rev_buf = rev->data;
-            s->nm_rev_buf_len = rev->size;
+            if (rev->mapped) {
+                /* 2026-12-08：大 rev.bin 在 nm_open 走临时文件 + mmap；
+                 * rev_load_mem/rev_free 约定缓冲区是 malloc 的，直接移交
+                 * mmap 基址会在 src_close/rev_free 里 free 出无效指针。
+                 * 这里复制一份 malloc 缓冲，再解掉原映射。 */
+                uint8_t *copy = malloc(rev->size ? rev->size : 1);
+                if (copy) {
+                    memcpy(copy, rev->data, rev->size);
+                    s->nm_rev_buf = copy;
+                    s->nm_rev_buf_len = rev->size;
+                }
+                sk_munmap(rev->mmap_base, rev->mapped_len);
+                ((NmFile *)rev)->mapped = 0;
+                ((NmFile *)rev)->mmap_base = NULL;
+                ((NmFile *)rev)->mapped_len = 0;
+            } else {
+                s->nm_rev_buf = rev->data;
+                s->nm_rev_buf_len = rev->size;
+            }
             /* 所有权已转移，避免 nm_close 重复 free */
             ((NmFile *)rev)->data = NULL;
             ((NmFile *)rev)->size = 0;

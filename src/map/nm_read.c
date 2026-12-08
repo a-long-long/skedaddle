@@ -709,28 +709,51 @@ int nm_wrap_to_nmbin_mmap(NmFile *nf, uint32_t kind, uint32_t rec_size,
     /* min_meta = 128 + 24 * NMBIN_MAX_FIELDS(16) = 512（不是 n_fields！） */
     size_t min_meta = 128 + 24 * 16;
     if (buf_len < min_meta) return -1;
-    size_t payload_len = buf_len - min_meta;
 
-    /* ★ nf 已是 mmap（nm_open 流式解压路径）：直接传递 mmap，零 copy */
-    if (nf->mapped) {
+    const uint8_t *payload_src = buf + min_meta;
+    size_t payload_len = buf_len - min_meta;
+    uint8_t *inner = NULL;
+
+    /* 2026-12-08：nmbin v3 的 payload 可带 NMBIN_FLAG_ZSTD（zstd 帧）。
+     * nm_open 只解了 .nm 外层压缩；这里必须再解内层 payload，否则 mapset
+     * 会把 zstd 帧头当节点记录读（eb 随机巨大 → 越界段错误）。 */
+    if (h.flags & NMBIN_FLAG_ZSTD) {
+        uint64_t want = h.payload_bytes;
+        if (want == 0 || want > (uint64_t)SIZE_MAX) return -1;
+        inner = malloc((size_t)want);
+        if (!inner) return -1;
+        size_t dres = ZSTD_decompress(inner, (size_t)want, buf + min_meta, payload_len);
+        if (ZSTD_isError(dres) || dres != (size_t)want) {
+            free(inner); return -1;
+        }
+        payload_src = inner;
+        payload_len = (size_t)want;
+        h.flags &= ~NMBIN_FLAG_ZSTD;   /* 交给下游的是已解压记录区 */
+    }
+
+    /* ★ nf 已是 mmap 且无内层 zstd：直接传递 mmap，零 copy */
+    if (nf->mapped && !inner) {
         out->hdr        = h;
         out->data       = (uint8_t *)buf + min_meta;
         out->data_len   = payload_len;
         out->mapped     = 1;
         out->mmap_base  = nf->mmap_base;
         out->mapped_len = nf->mapped_len;
-        nf->data = NULL;   /* 所有权转移给 NMBinFile */
+        nf->data = NULL;
+        nf->mapped = 0;              /* 所有权已转移，防 nm_close 双重 unmap */
+        nf->mmap_base = NULL;
+        nf->mapped_len = 0;
         return 0;
     }
 
-    /* ★ 按需加载路径：malloc copy 的 nf——payload 写临时文件 + mmap */
+    /* ★ 按需加载路径：payload 写临时文件 + mmap */
     if (tmp_dir && payload_len > 0) {
         char tmppath[4096];
         snprintf(tmppath, sizeof(tmppath), "%s/nm_%s.payload",
                  tmp_dir, nf->name);
         FILE *tf = fopen(tmppath, "wb");
         if (tf) {
-            fwrite(buf + min_meta, 1, payload_len, tf);
+            fwrite(payload_src, 1, payload_len, tf);
             fclose(tf);
             size_t mlen = 0;
             void *p = sk_mmap_file(tmppath, &mlen);
@@ -741,7 +764,13 @@ int nm_wrap_to_nmbin_mmap(NmFile *nf, uint32_t kind, uint32_t rec_size,
                 out->mapped_len = mlen;
                 out->mmap_base = p;
                 out->mapped    = 1;
-                free(nf->data);
+                if (inner) free(inner);
+                if (nf->mapped) {
+                    sk_munmap(nf->mmap_base, nf->mapped_len);
+                    nf->mapped = 0; nf->mmap_base = NULL; nf->mapped_len = 0;
+                } else {
+                    free(nf->data);
+                }
                 nf->data = NULL;
                 nf->size = 0;
                 return 0;
@@ -753,8 +782,8 @@ int nm_wrap_to_nmbin_mmap(NmFile *nf, uint32_t kind, uint32_t rec_size,
 
     /* malloc copy（老行为 / mmap 失败兜底） */
     uint8_t *payload = malloc(payload_len ? payload_len : 1);
-    if (!payload) return -1;
-    memcpy(payload, buf + min_meta, payload_len);
+    if (!payload) { free(inner); return -1; }
+    memcpy(payload, payload_src, payload_len);
 
     out->hdr = h;
     out->data      = payload;
@@ -762,7 +791,13 @@ int nm_wrap_to_nmbin_mmap(NmFile *nf, uint32_t kind, uint32_t rec_size,
     out->mapped    = 0;
     out->mmap_base = NULL;
 
-    free(nf->data);
+    if (inner) free(inner);
+    if (nf->mapped) {
+        sk_munmap(nf->mmap_base, nf->mapped_len);
+        nf->mapped = 0; nf->mmap_base = NULL; nf->mapped_len = 0;
+    } else {
+        free(nf->data);
+    }
     nf->data = NULL;
     nf->size = 0;
     return 0;
