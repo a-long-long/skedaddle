@@ -1455,6 +1455,10 @@ static void line_emit(Raster *rs, const LineCtx *c, uint64_t i,
     uint8_t cls = lr[LF_CLASS];
     /* LOD：步行道细节多、密度大，中高 zoom 才显示 */
     if (cls == RC_PATH && zoom < 14.0) return;
+    /* LOD：铁路/水系线在低 zoom 过于密集（北京区域数千条灰色/蓝色交叉线铺满全屏），
+     * z<14 不画，z>=14（1km 及更近）才显示。 */
+    if (cls == RC_RAIL && zoom < 14.0) return;
+    if (cls == RC_WATER && zoom < 14.0) return;
     if (zoom < 8.0) return;
 
     /* ★ 线要素同样不去重（理由同面要素，见 PLAN.md §23）。 */
@@ -1553,6 +1557,8 @@ static int paint_lines_banded(Raster *rs, const LineCtx *ctx, int32_t *lball,
         const uint8_t *lr = ctx->lines->data + (size_t)i * SK_LINE_BYTES;
         uint8_t cls = lr[LF_CLASS];
         if (cls == RC_PATH && zoom < 14.0) continue;
+        if (cls == RC_RAIL && zoom < 14.0) continue;
+        if (cls == RC_WATER && zoom < 14.0) continue;
         if (zoom < 8.0) continue;
 
         int xa, ya, xb, yb;
