@@ -14,6 +14,7 @@
 #include "route/revidx.h"
 #include "route/lmtable.h"
 #include "utils/geo.h"
+#include "utils/mem.h"        /* sk_munmap：接管 .nm rev.bin 的 mmap 失败清理 */
 #include "utils/plat.h"
 #include "route/st.h"
 #include "route/route_priv.h"
@@ -68,7 +69,9 @@ Router *router_create(const MapSet *ms, const RouteOpts *opt)
     if (!r) return NULL;
     r->ms = ms;
     /* .nm 按省 lazy：算路首次需要所有省同时可读（跨省缝合 + A*）。
-     * 这里一次性解开尚未加载的省并钉住；浏览阶段仍只解压视口内省份。 */
+     * Router 自己持有一份 routing_pin，直到 router_destroy；浏览阶段
+     * UI 的 set_view 才不会在 A* 中途把省卸掉。 */
+    mapset_routing_pin((MapSet *)ms);
     mapset_preload_all((MapSet *)ms);
     /* lm.bin 是**可选的加速表**：没有/版本不对就退回纯直线启发式，不算错误。
        ★ 必须在 w 兜底之前加载 —— w 的默认值取决于有没有这张表（见下）。 */
@@ -124,7 +127,9 @@ Router *router_create(const MapSet *ms, const RouteOpts *opt)
     r->rv = calloc((size_t)ms->n, sizeof(RevIdx));
     if (!r->ri || !r->rv) {
         st_free(&r->st[0]); st_free(&r->st[1]);
-        free(r->ri); free(r->rv); free(r);
+        free(r->ri); free(r->rv);
+        mapset_routing_unpin((MapSet *)ms);
+        free(r);
         return NULL;
     }
     return r;
@@ -172,6 +177,9 @@ void router_destroy(Router *r)
     free(r->ri);
     free(r->rv);
     lm_table_free(&r->lm);
+    /* Router 释放后再解 pin：保证 rev/nodes 的 munmap 不会发生在
+     * A* 或反向索引还活着的时候。归零后下一次 set_view 才会卸省。 */
+    mapset_routing_unpin((MapSet *)r->ms);
     free(r);
 }
 
@@ -697,15 +705,26 @@ static void expand_dir(Router *r, int dir, uint64_t ck, StEnt *e0,
         } else {
             RevIdx *rv = &r->rv[p];
             if (!rv->built) {
-                /* 2e：.nm 模式优先用预解压的 rev.bin buffer */
-                MapSrc *s_mut = (MapSrc *)s;      /* 转移 nm_rev_buf 所有权需要写 */
-                if (s_mut->nm_rev_buf) {
-                    uint8_t *buf = s_mut->nm_rev_buf;
-                    size_t buf_len = s_mut->nm_rev_buf_len;
-                    s_mut->nm_rev_buf = NULL;
-                    s_mut->nm_rev_buf_len = 0;
-                    if (rev_load_mem(buf, buf_len, &s->nodes, &s->edges, rv) != 0)
-                        free(buf);   /* 失败要 free，否则泄漏 */
+                /* 2e：.nm 模式优先用预解压的 rev.bin。大文件是 mmap，
+                 * 直接转移映射所有权，不再复制到 malloc。 */
+                MapSrc *s_mut = (MapSrc *)s;      /* 转移 nm_rev_file 所有权需要写 */
+                NmFile *nf = &s_mut->nm_rev_file;
+                if (nf->data) {
+                    uint8_t *buf = nf->data;
+                    size_t buf_len = nf->size;
+                    int mapped = nf->mapped;
+                    void *map_base = nf->mmap_base;
+                    size_t map_len = nf->mapped_len;
+                    memset(nf, 0, sizeof(*nf));   /* 先清所有权，失败也不能回头释放 */
+                    int rc = mapped
+                             ? rev_load_mapped(buf, buf_len, map_base, map_len,
+                                               &s->nodes, &s->edges, rv)
+                             : rev_load_mem(buf, buf_len,
+                                            &s->nodes, &s->edges, rv);
+                    if (rc != 0) {
+                        if (mapped && map_base) sk_munmap(map_base, map_len);
+                        else free(buf);           /* 失败要释放，否则泄漏 */
+                    }
                 }
                 /* 优先用构建期落盘的 rev.bin；没有或规模对不上就现场建。
                    两条路共用 rev_build_mem()，见 revidx.h 顶部的说明。 */

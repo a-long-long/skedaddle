@@ -21,4 +21,9 @@ void *sk_mmap_file(const char *path, size_t *out_len);
 /* 解除映射（Windows 上还要关掉映射句柄，所以地址和长度都要原样传回）。 */
 int sk_munmap(void *addr, size_t len);
 
+/* 异步预读整块映射：只触发内核 readahead，不改变映射语义，也不保证常驻。
+ * 用于「马上要随机访问的 rev.bin」——mmap 后不预读时，双向 A* 每次反向
+ * 展开都是一次磁盘缺页，实测能把 0.7s 的路线拖到 6s+。Windows 上暂空操作。 */
+void sk_mmap_willneed(void *addr, size_t len);
+
 #endif

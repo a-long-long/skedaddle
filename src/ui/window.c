@@ -814,10 +814,6 @@ void nav_request(App *a)
 {
     if (!a->pick_a.have || !a->pick_b.have) return;
 
-    /* 主线程先钉住省份：worker 里 router_create 要按省 lazy 解压所有省，
-     * 期间 UI 的 set_view 不能把它们卸掉（.nm rev 缓冲区所有权也只转一次）。 */
-    mapset_routing_pin(&a->ms);
-
     /* ① 在**主线程**拍快照：pick_a、via[]、n_via、pref_* 只有主线程写，这里是
      *    唯一的读点，拷贝期间的"撕裂"只可能来自它自己（不可能重入）。
      *    锁只用来交接这包快照，不覆盖后面 5 秒的算路。 */
@@ -849,6 +845,7 @@ void nav_request(App *a)
     if (sk_thread_spawn(nav_worker, a) != 0) {
         sk_mutex_lock(a->nav_mu);
         a->nav_busy = 0;
+        a->nav_pending = 0;
         sk_mutex_unlock(a->nav_mu);
         snprintf(a->nav_msg, sizeof(a->nav_msg), "算路线程起不来");
         return;

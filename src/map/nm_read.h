@@ -33,6 +33,10 @@ extern "C" {
 
 /* nm_open_ex 标志：跳过 routing 全段解压，只保留 TOC 供按文件延迟解压 */
 #define NM_OPEN_LAZY_ROUTING  0x1u
+/* nm_open_ex 标志：address 段也只建 TOC。交互前端在缺少 sidecar 时才调用
+ * nm_address_load() 逐省解压 places.db；sidecar 存在时完全不碰该段。
+ * 默认 nm_open() 不带此标志，保持工具/校验的“全解压”语义。 */
+#define NM_OPEN_LAZY_ADDRESS  0x2u
 
 /* 已解压的 section 文件（内存块，调用方负责 nm_close 释放） */
 typedef struct {
@@ -71,10 +75,15 @@ typedef struct {
     NmFile *contour;
     int     n_contour;
 
-    /* address 段解压后的文件列表（目前至多 places.db；全部预解压到内存，
-     * 由 mapset 合并成一份内嵌地名库。缺段 = 旧包/未带 --places，NULL） */
+    /* address 段解压后的文件列表（目前至多 places.db；默认全部预解压到内存，
+     * 由 mapset 合并成一份内嵌地名库。缺段 = 旧包/未带 --places，NULL）。
+     * NM_OPEN_LAZY_ADDRESS 时此数组为空，改用 address_toc + nm_address_load()。 */
     NmFile *address;
     int     n_address;
+
+    /* lazy address：只保留 TOC（KB 级），places.db 由 nm_address_load() 按需解压 */
+    NmToc  *address_toc;
+    int     n_address_toc;
 
     /* disp 段 TOC（不预解压，按需解压） */
     NmToc  *disp_toc;
@@ -121,8 +130,13 @@ int  nm_disp_decompress(const NmMap *m, const char *name,
 /* 2a-1：按名查找 contour 段文件 */
 const NmFile *nm_contour_find(const NmMap *m, const char *name);
 
-/* 按名查找 address 段文件（如 "places.db"），找不到返回 NULL */
+/* 按名查找 address 段文件（如 "places.db"），找不到返回 NULL。
+ * 仅非 lazy 模式有效；lazy 模式请用 nm_address_load()。 */
 const NmFile *nm_address_find(const NmMap *m, const char *name);
+
+/* lazy address：按名解压一个 address 文件成 NmFile（调用方释放 data/mmap）。
+ * tmp_dir 使用 m->tmp_dir；大文件同样走临时文件 + mmap，避免整块 malloc 峰值。 */
+int  nm_address_load(const NmMap *m, const char *name, NmFile *out);
 
 /* 2a：把 NmFile 内存块包装成 NMBinFile（mapped=0, malloc 模式）
  * rec_size: 每条记录字节数（nodes=20, edges=18, osm_ids=8）

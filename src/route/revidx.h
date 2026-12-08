@@ -53,6 +53,14 @@ int  rev_load_mem(uint8_t *buf, size_t buf_len,
                   const NMBinFile *nodes, const NMBinFile *edges,
                   RevIdx *rv);
 
+/* 2e-mmap：buffer 本身来自 mmap（.nm 大文件流式解压到临时文件后映射）。
+ * map_base/map_len 是 sk_mmap_file 的返回值；成功后所有权转移给 rv，
+ * rev_free 用 sk_munmap 释放，不再复制到 malloc。 */
+int  rev_load_mapped(uint8_t *buf, size_t buf_len,
+                     void *map_base, size_t map_len,
+                     const NMBinFile *nodes, const NMBinFile *edges,
+                     RevIdx *rv);
+
 /* 构建并写 <dir>/rev.bin（先写 .tmp 再 rename，写失败不影响调用方）。0 = 成功 */
 int  rev_write(const char *dir, const NMBinFile *nodes, const NMBinFile *edges);
 

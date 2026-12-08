@@ -300,25 +300,25 @@ static int v3_load_mem_section(FILE *fp, size_t flen,
     return 0;
 }
 
-/* lazy 模式：只建 routing 段 TOC（名字 + 文件偏移 + 尺寸），不解压任何文件。
- * 逻辑与下面 disp TOC 一致，但常量/错误文案按 routing 段走。 */
-static int v3_build_routing_toc(FILE *fp, size_t flen, const NmDirEnt *de,
+/* lazy 模式：只建一个段的 TOC（名字 + 文件偏移 + 尺寸），不解压任何文件。
+ * routing / address 共用；错误文案按 de->name 走。 */
+static int v3_build_section_toc(FILE *fp, size_t flen, const NmDirEnt *de,
                                 NmToc **out_toc, int *out_n,
                                 char *err, size_t err_sz)
 {
     if ((uint64_t)de->offset + de->size > flen) {
-        if (err) snprintf(err, err_sz, "nm: routing 段越界");
+        if (err) snprintf(err, err_sz, "nm: %s 段越界", de->name);
         return -1;
     }
     uint8_t hdr4[4];
     if (fseek(fp, (long)de->offset, SEEK_SET) != 0 ||
         fread(hdr4, 1, 4, fp) != 4) {
-        if (err) snprintf(err, err_sz, "nm: routing 段头读取失败");
+        if (err) snprintf(err, err_sz, "nm: %s 段头读取失败", de->name);
         return -1;
     }
     uint32_t nfiles = rd_u32(hdr4);
     if (nfiles > 100000) {
-        if (err) snprintf(err, err_sz, "nm: routing nfiles=%u 异常", nfiles);
+        if (err) snprintf(err, err_sz, "nm: %s nfiles=%u 异常", de->name, nfiles);
         return -1;
     }
     *out_toc = NULL; *out_n = 0;
@@ -326,7 +326,7 @@ static int v3_build_routing_toc(FILE *fp, size_t flen, const NmDirEnt *de,
 
     uint32_t pool_start = 4 + nfiles * NM_TOC_ENT_V3;
     if (pool_start > de->size) {
-        if (err) snprintf(err, err_sz, "nm: routing TOC 越界");
+        if (err) snprintf(err, err_sz, "nm: %s TOC 越界", de->name);
         return -1;
     }
     uint8_t *toc_buf = malloc((size_t)nfiles * NM_TOC_ENT_V3);
@@ -334,7 +334,7 @@ static int v3_build_routing_toc(FILE *fp, size_t flen, const NmDirEnt *de,
     if (fread(toc_buf, 1, (size_t)nfiles * NM_TOC_ENT_V3, fp) !=
         (size_t)nfiles * NM_TOC_ENT_V3) {
         free(toc_buf);
-        if (err) snprintf(err, err_sz, "nm: routing TOC 读取失败");
+        if (err) snprintf(err, err_sz, "nm: %s TOC 读取失败", de->name);
         return -1;
     }
     uint32_t max_path = 0;
@@ -354,7 +354,7 @@ static int v3_build_routing_toc(FILE *fp, size_t flen, const NmDirEnt *de,
     memcpy(meta, hdr4, 4);
     if (fread(meta + 4, 1, head_total - 4, fp) != head_total - 4) {
         free(meta); free(toc_buf);
-        if (err) snprintf(err, err_sz, "nm: routing 段头读取失败");
+        if (err) snprintf(err, err_sz, "nm: %s 段头读取失败", de->name);
         return -1;
     }
     free(toc_buf);
@@ -384,7 +384,7 @@ static int v3_build_routing_toc(FILE *fp, size_t flen, const NmDirEnt *de,
         if (zstd_sz == 0) continue;
         uint32_t stored = (zstd_sz == NM_RAW_FLAG) ? raw_sz : zstd_sz;
         if (data_file_off + stored > data_end) {
-            if (err) snprintf(err, err_sz, "nm: routing/%s 数据越界", toc[i].name);
+            if (err) snprintf(err, err_sz, "nm: %s/%s 数据越界", de->name, toc[i].name);
             free(toc); free(meta);
             *out_toc = NULL; *out_n = 0;
             return -1;
@@ -443,7 +443,7 @@ static int nm_open_v3(FILE *fp, const uint8_t *hdr, size_t flen, NmMap *out,
     if (flags & NM_OPEN_LAZY_ROUTING) {
         /* 按省延迟解压：只留下 TOC，nodes/edges/rev 等大文件等首次进省
          * 由 nm_routing_load() 解；启动 8 省不再一次性付 80s 解压。 */
-        if (v3_build_routing_toc(fp, flen, &dr, &out->routing_toc,
+        if (v3_build_section_toc(fp, flen, &dr, &out->routing_toc,
                                  &out->n_routing_toc, err, err_sz) != 0)
             return -1;
     } else if (v3_load_mem_section(fp, flen, &dr, &out->routing, &out->n_routing,
@@ -453,12 +453,18 @@ static int nm_open_v3(FILE *fp, const uint8_t *hdr, size_t flen, NmMap *out,
         v3_load_mem_section(fp, flen, &dc, &out->contour, &out->n_contour,
                             tmp_dir, mmap_threshold, err, err_sz) != 0)
         return -1;
-    /* address 段（可选）：与 routing 同为"打开即全解压"——一个省的子库
-     * 就几 MB，预解压换"加载后零 mmap 读"，合并端直接拿内存 buffer。 */
-    if (has_addr &&
-        v3_load_mem_section(fp, flen, &da, &out->address, &out->n_address,
-                            tmp_dir, mmap_threshold, err, err_sz) != 0)
-        return -1;
+    /* address 段（可选）。默认保持“打开即全解压”，兼容工具/校验；
+     * 交互前端用 NM_OPEN_LAZY_ADDRESS 只建 TOC，等 sidecar 确实缺失时再
+     * 由 nm_address_load() 逐省解压——sidecar 存在时连解压都不做。 */
+    if (has_addr) {
+        if (flags & NM_OPEN_LAZY_ADDRESS) {
+            if (v3_build_section_toc(fp, flen, &da, &out->address_toc,
+                                     &out->n_address_toc, err, err_sz) != 0)
+                return -1;
+        } else if (v3_load_mem_section(fp, flen, &da, &out->address, &out->n_address,
+                                       tmp_dir, mmap_threshold, err, err_sz) != 0)
+            return -1;
+    }
 
     /* disp 段：只建 TOC，不解压（O(文件数)，不再全段扫描帧头） */
     if (has_disp && dd.size >= 4) {
@@ -798,13 +804,11 @@ int nm_routing_header(const NmMap *m, const char *name, NMBinHeader *hdr)
     return 0;
 }
 
-int nm_routing_load(const NmMap *m, const char *name, NmFile *out,
-                    const char *tmp_dir)
+static int nm_toc_load(const NmMap *m, const NmToc *t, NmFile *out,
+                       const char *tmp_dir)
 {
-    if (!out) return -1;
+    if (!m || !t || !out || t->zstd_size == 0 || t->raw_size == 0) return -1;
     memset(out, 0, sizeof(*out));
-    const NmToc *t = routing_toc_find(m, name);
-    if (!t || t->zstd_size == 0 || t->raw_size == 0) return -1;
     if (!tmp_dir || !*tmp_dir) tmp_dir = m->tmp_dir;
 
     FILE *fp = fopen(m->nm_path, "rb");
@@ -854,6 +858,30 @@ int nm_routing_load(const NmMap *m, const char *name, NmFile *out,
     out->size = t->raw_size;
     snprintf(out->name, sizeof(out->name), "%s", t->name);
     return 0;
+}
+
+int nm_routing_load(const NmMap *m, const char *name, NmFile *out,
+                    const char *tmp_dir)
+{
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    return nm_toc_load(m, routing_toc_find(m, name), out, tmp_dir);
+}
+
+static const NmToc *address_toc_find(const NmMap *m, const char *name)
+{
+    if (!m || !m->address_toc) return NULL;
+    for (int i = 0; i < m->n_address_toc; i++)
+        if (strcmp(m->address_toc[i].name, name) == 0)
+            return &m->address_toc[i];
+    return NULL;
+}
+
+int nm_address_load(const NmMap *m, const char *name, NmFile *out)
+{
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    return nm_toc_load(m, address_toc_find(m, name), out, NULL);
 }
 
 const NmFile *nm_contour_find(const NmMap *m, const char *name)
@@ -943,6 +971,9 @@ void nm_close(NmMap *m)
     m->contour = NULL;
     NM_FREE_FILES(m->address, m->n_address);
     m->address = NULL;
+    free(m->address_toc);
+    m->address_toc = NULL;
+    m->n_address_toc = 0;
     #undef NM_FREE_FILES
 
     free(m->disp_toc);

@@ -329,6 +329,24 @@ int rev_load_mem(uint8_t *buf, size_t buf_len,
     return 0;
 }
 
+int rev_load_mapped(uint8_t *buf, size_t buf_len,
+                    void *map_base, size_t map_len,
+                    const NMBinFile *nodes, const NMBinFile *edges,
+                    RevIdx *rv)
+{
+    /* 反向 A* 会随机跳读整张 list；文件映射冷启动时每次展开都是一次缺页。
+     * 只做异步预读，不改变「页可被内核回收」的 mmap 语义。 */
+    sk_mmap_willneed(map_base, map_len);
+    if (rev_load_mem(buf, buf_len, nodes, edges, rv) != 0) return -1;
+    /* rev_load_mem 已把 start/list 指到 buf；这里只改释放方式：
+     * 不再 free(buf)，而是 munmap 原始映射。 */
+    rv->nm_owned = 0;
+    rv->mapped = 1;
+    rv->map_base = (uint8_t *)map_base;
+    rv->map_len = map_len;
+    return 0;
+}
+
 void rev_free(RevIdx *rv)
 {
     if (!rv) return;

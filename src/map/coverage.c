@@ -1,6 +1,7 @@
 #include "map/coverage.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "map/coordkey.h"
@@ -11,6 +12,36 @@ typedef struct {
     int           n;      /* 找到几条边 */
     int           prov;   /* 第一条边来自哪个省 */
 } CovHit;
+
+static int64_t bbox_area(const int32_t b[4])
+{
+    return ((int64_t)b[2] - b[0]) * ((int64_t)b[3] - b[1]);
+}
+
+/* 只用轻量 tiles.bin 探针 + bbox 面积挑省，不加载 routing。
+ * 先看查询点所在 Z14 tile 里哪些 bbox 命中省真的有边，再取其中 bbox 最小者；
+ * 所有省在这格都没边（海上/空白）时退回第一个 bbox 命中省。 */
+static int prov_by_probe(const MapSet *ms, int32_t lat_e7, int32_t lon_e7)
+{
+    double wx, wy;
+    sk_mercator(lat_e7 / 1e7, lon_e7 / 1e7, &wx, &wy);
+    double Z = (double)(1u << SK_TILE_Z);
+    int cx = (int)(wx * Z), cy = (int)(wy * Z);
+
+    int first = -1, best = -1;
+    int64_t best_area = 0;
+    for (int i = 0; i < ms->n; i++) {
+        const MapSrc *s = &ms->srcs[i];
+        if (lat_e7 < s->bbox[0] || lon_e7 < s->bbox[1] ||
+            lat_e7 > s->bbox[2] || lon_e7 > s->bbox[3])
+            continue;
+        if (first < 0) first = i;
+        if (mapset_prov_tile_state(ms, i, cx, cy) <= 0) continue;
+        int64_t a = bbox_area(s->bbox);
+        if (best < 0 || a < best_area) { best = i; best_area = a; }
+    }
+    return best >= 0 ? best : first;
+}
 
 static void count_edge(const MapSrc *s, uint32_t from_node, uint32_t edge_idx,
                        void *ud)
@@ -44,33 +75,7 @@ int mapset_coverage(const MapSet *ms, double lat, double lon, double radius_m,
     int32_t lat_e7 = (int32_t)(lat * 1e7);
     int32_t lon_e7 = (int32_t)(lon * 1e7);
 
-    /* ---- 粗判：落在哪个省的 bbox 内 ---- */
-    int hit = -1;
-    for (int i = 0; i < ms->n; i++) {
-        const MapSrc *s = &ms->srcs[i];
-        if (lat_e7 < s->bbox[0] || lon_e7 < s->bbox[1] ||
-            lat_e7 > s->bbox[2] || lon_e7 > s->bbox[3])
-            continue;
-        /* bbox 在卸载后仍保留，所以这里即使省已卸载也能命中；命中后确保打开
-         * 再查瓦片/命名，避免"视口外查询"误报无数据（卸载前全省常驻时无此问题）。 */
-        mapset_ensure_loaded((MapSet *)ms, i);
-        if (hit < 0) hit = i;
-    }
-    if (hit < 0) return COV_NONE;                 /* 一个省的 bbox 都没盖住 */
-
-    /* bbox 会重叠（天津的 bbox 能盖到北京边上），所以省名不能直接用 bbox 命中的
-       那个，要走 mapset_detail_prov：它会在被完全包含的小省里挑真正含有该坐标的
-       那个（北京 ⊂ 河北，落在北京市内就该说 beijing，而不是 hebei）。 */
-    int detail = mapset_detail_prov(ms, lat_e7, lon_e7, hit);
-    if (detail < 0 || detail >= ms->n) detail = hit;
-    if (prov_out && cap) snprintf(prov_out, cap, "%s", ms->srcs[detail].name);
-
-    /* 细判：那附近到底有没有路 */
-    int have_index = 0;
-    for (int i = 0; i < ms->n; i++)
-        if (ms->srcs[i].loaded && ms->srcs[i].has_tiles) { have_index = 1; break; }
-    if (!have_index) return COV_UNKNOWN;
-
+    /* Z14 瓦片坐标先算出来：粗判和细判共用。 */
     double wx, wy;
     sk_mercator(lat, lon, &wx, &wy);
     double Z = (double)(1u << SK_TILE_Z);
@@ -84,9 +89,77 @@ int mapset_coverage(const MapSet *ms, double lat, double lon, double radius_m,
     if (r < 1) r = 1;
     if (r > 3) r = 3;                             /* 最多 7×7，够了 */
 
+    /* ---- 粗判：落在哪些省的 bbox 内 ----
+     * bbox 会嵌套重叠（北京/天津 ⊂ 河北）。按 bbox 面积从小到大，先看查询点
+     * **所在那一个 Z14 tile** 里谁真的有边：小省这格有边就选它并停止，不再
+     * 为同一点加载包含它的大省。只看一格（不扩 7×7）是为了避免把 2.4km 外
+     * 的邻省道路算成"本省覆盖"，也避免把最近边扫描带进拖动热路径。
+     * 探针不可用（目录模式且尚未加载）才退回 ensure_loaded 旧逻辑。 */
+    int *idx = malloc((size_t)ms->n * sizeof(*idx));
+    if (!idx) return COV_UNKNOWN;
+    int nidx = 0, hit = -1;
+    for (int i = 0; i < ms->n; i++) {
+        const MapSrc *s = &ms->srcs[i];
+        if (lat_e7 < s->bbox[0] || lon_e7 < s->bbox[1] ||
+            lat_e7 > s->bbox[2] || lon_e7 > s->bbox[3])
+            continue;
+        if (hit < 0) hit = i;
+        idx[nidx++] = i;
+    }
+    if (nidx == 0) { free(idx); return COV_NONE; }
+
+    /* 面积小者优先：北京/天津会排在河北前面。 */
+    for (int a = 0; a < nidx; a++) {
+        for (int b = a + 1; b < nidx; b++) {
+            if (bbox_area(ms->srcs[idx[b]].bbox) < bbox_area(ms->srcs[idx[a]].bbox)) {
+                int t = idx[a]; idx[a] = idx[b]; idx[b] = t;
+            }
+        }
+    }
+
+    int cand = -1, probed = 0, used_probe = 0;
+    for (int k = 0; k < nidx; k++) {
+        int i = idx[k];
+        int st = mapset_prov_tile_state(ms, i, cx, cy);
+        if (st >= 0) probed = 1;
+
+        if (st > 0) {
+            mapset_ensure_loaded((MapSet *)ms, i);
+            cand = i;
+            used_probe = 1;
+            break;                  /* 更小的 bbox 已解释查询点，大省不必再开 */
+        }
+        if (st < 0) {
+            mapset_ensure_loaded((MapSet *)ms, i);
+            if (cand < 0) cand = i;
+        }
+    }
+    free(idx);
+
+    /* 探针明确说附近没边：不必加载任何省，保留 bbox 命中的省名即可。 */
+    if (cand < 0) {
+        if (prov_out && cap) snprintf(prov_out, cap, "%s", ms->srcs[hit].name);
+        int have_index = 0;
+        for (int i = 0; i < ms->n; i++)
+            if (ms->srcs[i].loaded && ms->srcs[i].has_tiles) { have_index = 1; break; }
+        /* 探针已明确回答"附近每一格都没有边" ⇒ 这是可靠的 BBOX_ONLY，
+         * 不能因为省尚未加载就说"无法判断"。 */
+        return (probed || have_index) ? COV_BBOX_ONLY : COV_UNKNOWN;
+    }
+
+    if (prov_out && cap) snprintf(prov_out, cap, "%s", ms->srcs[cand].name);
+
+    /* 细判：那附近到底有没有路 */
+    int have_index = 0;
+    for (int i = 0; i < ms->n; i++)
+        if (ms->srcs[i].loaded && ms->srcs[i].has_tiles) { have_index = 1; break; }
+    if (!have_index) return COV_UNKNOWN;
+
     CovHit h;
     if (tiles_have_edge(ms, cx, cy, r, &h) > 0) {
-        if (h.prov >= 0 && h.prov < ms->n && prov_out && cap)
+        /* 目录模式没探针时 cand 只是第一个 bbox 命中省，用真正提供边的省覆盖；
+         * .nm 探针路径保留按 bbox 最小选出的 cand，避免被大省重复数据带偏。 */
+        if (!used_probe && h.prov >= 0 && h.prov < ms->n && prov_out && cap)
             snprintf(prov_out, cap, "%s", ms->srcs[h.prov].name);
         return COV_HAS_ROAD;
     }
@@ -247,21 +320,15 @@ int coverage_locate(const MapSet *ms, double lat, double lon, CovPlace *out)
     int32_t lat_e7 = (int32_t)(lat * 1e7);
     int32_t lon_e7 = (int32_t)(lon * 1e7);
 
-    /* ---- 落在哪个省的 bbox 里 ---- */
-    int hit = -1;
-    for (int i = 0; i < ms->n; i++) {
-        const MapSrc *s = &ms->srcs[i];
-        if (lat_e7 < s->bbox[0] || lon_e7 < s->bbox[1] ||
-            lat_e7 > s->bbox[2] || lon_e7 > s->bbox[3])
-            continue;
-        if (hit < 0) hit = i;
-    }
+    /* ---- 落在哪个省 ----
+     * bbox 嵌套重叠（北京/天津 ⊂ 河北）时，光比 bbox 面积不够：天津 bbox
+     * 比北京大，却把北京中心也框进去了。先用轻量 tiles.bin 探针看"查询点
+     * 这格谁真的有边"，再在命中的省里取 bbox 最小者；都没边才退回第一个
+     * bbox 命中省。不需要解压 routing，也不会因精确坐标匹配落空而误报。 */
+    int hit = prov_by_probe(ms, lat_e7, lon_e7);
 
     if (hit >= 0) {
-        /* bbox 重叠时挑真正含该坐标的那个（北京 ⊂ 河北），与 mapset_coverage 同源 */
-        int detail = mapset_detail_prov(ms, lat_e7, lon_e7, hit);
-        if (detail < 0 || detail >= ms->n) detail = hit;
-        const char *id = ms->srcs[detail].name;
+        const char *id = ms->srcs[hit].name;
         const char *cn = prov_cn(id);
         snprintf(out->prov_id, sizeof(out->prov_id), "%s", id);
         snprintf(out->prov,    sizeof(out->prov),    "%s", (cn && *cn) ? cn : id);
@@ -272,7 +339,7 @@ int coverage_locate(const MapSet *ms, double lat, double lon, CovPlace *out)
         dl_id_for_prov(id, dl_id, sizeof(dl_id));
         snprintf(out->dl_name,  sizeof(out->dl_name),  "%s", dl_id);
         snprintf(out->dl_label, sizeof(out->dl_label), "%s", (cn && *cn) ? cn : id);
-        return detail;
+        return hit;
     }
 
     /* ---- 一个 bbox 都没盖住：先用省会表推断"大致是哪个省"，再报距离 ----

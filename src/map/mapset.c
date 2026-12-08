@@ -21,6 +21,16 @@
 static int  disp_open(MapSrc *s);
 static void src_free_disp(MapSrc *s);
 static int  src_load_disp_tiles(MapSrc *s, const int32_t eb[4]);
+static uint32_t tile_cnt_of(const NMBinFile *t, int tx, int ty);
+
+/* 释放一个按需解压的 NmFile（malloc 或 mmap 二态） */
+static void nmfile_release(NmFile *nf)
+{
+    if (!nf) return;
+    if (nf->mapped && nf->mmap_base) sk_munmap(nf->mmap_base, nf->mapped_len);
+    else free(nf->data);
+    memset(nf, 0, sizeof(*nf));
+}
 
 /* ------------------------------------------------------------------ */
 /* 单省加载                                                              */
@@ -68,6 +78,7 @@ static void src_close(MapSrc *s)
         nmbin_close(&s->tiles);
         nmbin_close(&s->edgelist);
     }
+    if (s->has_tiles_probe) nmbin_close(&s->tiles_probe);
     name_pool_close(&s->np);
     nmbin_close(&s->lanes);
     name_pool_close(&s->lnp);
@@ -78,8 +89,8 @@ static void src_close(MapSrc *s)
     /* 2a-2：.nm 模式——routing/contour 内存块所有权已转移给 NMBinFile，
      * nmbin_close 会 free。这里只需 nm_close 释放 mmap 句柄 + disp_toc 数组。 */
     if (s->nm) { nm_close(s->nm); free(s->nm); s->nm = NULL; }
-    /* 2e：rev.bin buffer 若没被路由消费（没建 Router），这里 free */
-    if (s->nm_rev_buf) { free(s->nm_rev_buf); s->nm_rev_buf = NULL; s->nm_rev_buf_len = 0; }
+    /* 2e：rev.bin 若没被路由消费（没建 Router），这里释放 mmap/malloc */
+    nmfile_release(&s->nm_rev_file);
     memset(s, 0, sizeof(*s));
 }
 
@@ -467,7 +478,8 @@ static int src_open_from_nm(MapSrc *s, const char *nm_path)
     NmMap *nm = calloc(1, sizeof(NmMap));
     if (!nm) return -1;
     char err[256] = {0};
-    if (nm_open_ex(nm_path, nm, NM_OPEN_LAZY_ROUTING, err, sizeof(err)) != 0) {
+    if (nm_open_ex(nm_path, nm, NM_OPEN_LAZY_ROUTING | NM_OPEN_LAZY_ADDRESS,
+                   err, sizeof(err)) != 0) {
         fprintf(stderr, "图集: %s nm_open 失败: %s\n", s->name, err);
         free(nm);
         return -1;
@@ -532,8 +544,21 @@ static int src_open_from_nm(MapSrc *s, const char *nm_path)
     s->has_tiles = 0;
     memset(&s->tiles, 0, sizeof(s->tiles));
     memset(&s->edgelist, 0, sizeof(s->edgelist));
-    s->nm_rev_buf = NULL;
-    s->nm_rev_buf_len = 0;
+    memset(&s->nm_rev_file, 0, sizeof(s->nm_rev_file));
+
+    /* 轻量探针：只解压 tiles.bin（几 KB~几百 KB），供 set_view/coverage
+     * 判断"bbox 重叠但视口内其实没有该省边"的情况。edgelist 仍随 routing
+     * 延迟加载；探针不参与路由/渲染。 */
+    memset(&s->tiles_probe, 0, sizeof(s->tiles_probe));
+    s->has_tiles_probe = 0;
+    if (nm_disp_load_nmbin(nm, "tiles.bin", &s->tiles_probe) == 0) {
+        if (tiles_index_ok(&s->tiles_probe)) {
+            s->has_tiles_probe = 1;
+        } else {
+            nmbin_close(&s->tiles_probe);
+        }
+    }
+
     if (disp_open(s) != 0) s->has_disp_tiles = 0;
 
     printf("图集: %s 从 .nm 加载元数据（%u routing / %u disp / %u contour, tiles=%d）\n",
@@ -542,8 +567,9 @@ static int src_open_from_nm(MapSrc *s, const char *nm_path)
 }
 
 /* 按省首次进视口 / 首次算路时解压 routing 段大文件。
- * 已经解开过直接返回；.nm 省份一旦加载就不再卸载（见 mapset_set_view），
- * 所以 nm_rev_buf 的所有权只会在 RevIdx / src_close 之间转移一次。 */
+ * 已经解开过直接返回；Router 存活期间 routing_refs>0 不卸载，Router 销毁后
+ * set_view 可卸载并在此重开。nm_rev_file 的所有权在 RevIdx / src_unload 之间
+ * 只转移一次（RevIdx 接管后 MapSrc 清零，重开时重新解压）。 */
 static int src_load_routing(MapSrc *s)
 {
     if (!s->nm) return -1;
@@ -649,27 +675,18 @@ static int src_load_routing(MapSrc *s)
         }
     }
 
-    /* rev.bin：路由反向索引优先用现成表，省去 rev_build_mem 的几百 ms。 */
-    s->nm_rev_buf = NULL;
-    s->nm_rev_buf_len = 0;
-    if (nm_routing_load(s->nm, "rev.bin", &nf, tmpdir) == 0) {
-        if (nf.mapped) {
-            uint8_t *copy = malloc(nf.size ? nf.size : 1);
-            if (copy) {
-                memcpy(copy, nf.data, nf.size);
-                s->nm_rev_buf = copy;
-                s->nm_rev_buf_len = nf.size;
-            }
-            sk_munmap(nf.mmap_base, nf.mapped_len);
-        } else {
-            s->nm_rev_buf = nf.data;
-            s->nm_rev_buf_len = nf.size;
-        }
-    }
+    /* rev.bin：路由反向索引优先用现成表，省去 rev_build_mem 的几百 ms。
+     * ★ 不再把 mmap 内容复制到 malloc：整块 NmFile 直接交给 RevIdx，
+     *   8 省可省约 0.35GB 常驻内存。 */
+    memset(&s->nm_rev_file, 0, sizeof(s->nm_rev_file));
+    if (nm_routing_load(s->nm, "rev.bin", &nf, tmpdir) == 0)
+        s->nm_rev_file = nf;
 
-    /* rec_count 已在元数据阶段读到；wrap 后的头应当一致，保留原值防坏包改数。 */
-    s->nodes.hdr.rec_count = saved_nodes.rec_count;
-    s->edges.hdr.rec_count = saved_edges.rec_count;
+    /* rec_count 已在元数据阶段读到；wrap 后的头应当一致，保留原值防坏包改数。
+     * 卸载后重开时 saved_* 已被 memset 成 0，此时用 wrap 头里的新值，不能
+     * 把刚解出来的 rec_count 反向清零（否则重载后 tiles/edgelist 全空）。 */
+    if (saved_nodes.rec_count) s->nodes.hdr.rec_count = saved_nodes.rec_count;
+    if (saved_edges.rec_count) s->edges.hdr.rec_count = saved_edges.rec_count;
     return 0;
 
 fail:
@@ -696,8 +713,7 @@ fail:
     s->has_restr = 0;
     s->has_lanes = 0;
     s->has_tiles = 0;
-    s->nm_rev_buf = NULL;
-    s->nm_rev_buf_len = 0;
+    nmfile_release(&s->nm_rev_file);
     return -1;
 }
 
@@ -902,7 +918,10 @@ static int src_unload(MapSrc *s)
     /* ★ 显示层分 tile 的拼接缓冲也是手 malloc（mapped=0），nmbin_close 不会释放，
      * 这里先回收；普通省 has_disp_tiles=0，src_free_disp 是空操作。 */
     src_free_disp(s);
-    if (s->has_contours) {
+    /* .nm 的 contour 是 NmMap 元数据段的内存视图，不属于可重开的 routing
+     * 大文件；卸载时保留（否则 has_contours 仍为 1 但 data 已空）。目录模式
+     * 的 contour 是独立文件，随 src_open_files 重新打开，这里正常关闭。 */
+    if (s->has_contours && !s->nm) {
         nmbin_close(&s->contours);
         nmbin_close(&s->contour_polyrefs);
         nmbin_close(&s->contour_pts);
@@ -914,6 +933,7 @@ static int src_unload(MapSrc *s)
     name_pool_close(&s->np);
     nmbin_close(&s->lanes);
     name_pool_close(&s->lnp);
+    nmfile_release(&s->nm_rev_file);   /* 未被 Router 接管则释放 rev 映射 */
     s->has_lanes = 0;
     free(s->area_bbox);
     free(s->line_bbox);
@@ -1209,6 +1229,7 @@ int mapset_load(MapSet *ms, const char *graph_dir)
 
     /* PBF 显示层后台解码：建锁 + 初始空闲任务槽（job_prov=-1 表示无在途）。 */
     ms->dmap_mtx = sk_mutex_create();
+    ms->routing_mtx = sk_mutex_create();
     ms->job_prov = -1;
 
     /* 2a-2：.nm 单文件——graph_dir 直接就是 products/maps/<省>.nm */
@@ -1246,6 +1267,7 @@ int mapset_load(MapSet *ms, const char *graph_dir)
         mapset_free(ms);
         memset(ms, 0, sizeof(*ms));
         ms->dmap_mtx = sk_mutex_create();
+        ms->routing_mtx = sk_mutex_create();
         ms->job_prov = -1;
     }
 
@@ -1405,6 +1427,51 @@ void mapset_prefetch_bbox(const int32_t vb[4], const MapPrefetch *pf, int32_t ou
     out[3] = (int32_t)lo1;
 }
 
+/* 轻量判断：探针索引在展开视口覆盖的 Z14 tile 里是否至少有一条边。
+ * 无探针返回 1（不改变旧 bbox 行为）。 */
+static int tiles_probe_view_has_data(const MapSrc *s, const int32_t eb[4])
+{
+    if (!s->has_tiles_probe || !s->tiles_probe.data ||
+        s->tiles_probe.hdr.rec_count < 2) return 1;
+    const uint8_t *td = s->tiles_probe.data;
+    uint32_t minx = sk_get_u32(td + TF_EDGE_OFF);
+    uint32_t miny = sk_get_u32(td + TF_EDGE_CNT);
+    uint32_t nx   = sk_get_u32(td + SK_TILE_REC_BYTES + TF_EDGE_OFF);
+    uint32_t ny   = sk_get_u32(td + SK_TILE_REC_BYTES + TF_EDGE_CNT);
+    if (nx == 0 || ny == 0 ||
+        (uint64_t)nx * ny > s->tiles_probe.hdr.rec_count - 2) return 1;
+
+    double wxa, wya, wxb, wyb;
+    sk_mercator((double)eb[0] / 1e7, (double)eb[1] / 1e7, &wxa, &wya);
+    sk_mercator((double)eb[2] / 1e7, (double)eb[3] / 1e7, &wxb, &wyb);
+    double Z = (double)(1u << SK_TILE_Z);
+    int tx_lo = (int)(fmin(wxa, wxb) * Z);
+    int tx_hi = (int)(fmax(wxa, wxb) * Z);
+    int ty_lo = (int)(fmin(wya, wyb) * Z);
+    int ty_hi = (int)(fmax(wya, wyb) * Z);
+    if (tx_lo < (int)minx) tx_lo = (int)minx;
+    if (ty_lo < (int)miny) ty_lo = (int)miny;
+    if (tx_hi > (int)(minx + nx - 1)) tx_hi = (int)(minx + nx - 1);
+    if (ty_hi > (int)(miny + ny - 1)) ty_hi = (int)(miny + ny - 1);
+
+    for (int ty = ty_lo; ty <= ty_hi; ty++)
+        for (int tx = tx_lo; tx <= tx_hi; tx++)
+            if (tile_cnt_of(&s->tiles_probe, tx, ty) > 0) return 1;
+    return 0;
+}
+
+/* routing_refs 的跨线程读：主线程 set_view 与算路线程的 pin/unpin 可能并发，
+ * 普通 int 自增会丢更新（Android/ARM 上尤其危险），必须走同一把锁。 */
+static int routing_pinned(MapSet *ms)
+{
+    if (!ms) return 0;
+    if (!ms->routing_mtx) return ms->routing_refs > 0;
+    sk_mutex_lock(ms->routing_mtx);
+    int pinned = ms->routing_refs > 0;
+    sk_mutex_unlock(ms->routing_mtx);
+    return pinned;
+}
+
 void mapset_set_view(MapSet *ms, const int32_t vb[4])
 {
     /* 旧语义：四周各扩 50%。保留给不关心方向的调用方（离屏、工具、单省演示）。 */
@@ -1428,24 +1495,24 @@ void mapset_set_view_prefetch(MapSet *ms, const int32_t vb[4],
     for (int i = 0; i < ms->n; i++) {
         MapSrc *s = &ms->srcs[i];
         int ov = bbox_overlap(s->bbox, eb);
+        /* bbox 会嵌套重叠（京/津 ⊂ 冀），先用轻量 tiles.bin 探针排除
+         * “bbox 盖到但视口内没有该省边”的省，别为空白区域解整省 routing。 */
+        if (ov && s->has_tiles_probe && !tiles_probe_view_has_data(s, eb)) ov = 0;
         if (ov && !s->loaded) {
             s->loaded = (src_open_files(s) == 0);
         } else if (ov) {
             /* 视口回来了：取消上一帧记下的"待卸"（那时欠的是别人的账）。 */
             s->unload_pending = 0;
-        } else if (s->loaded && !s->unload_pending && !ms->routing_pin) {
+        } else if (s->loaded && !s->unload_pending && !routing_pinned(ms)) {
             /* ★ 只有真的卸掉了才改 loaded（2026-11-16）：解码在途时 src_unload
              *   返回 0，loaded 必须保持 1——文件确实还映射着，谎报 0 会让下一次
              *   视口进省重复 mmap 并拆掉 worker 依赖的 pin。推迟的账由
              *   mapset_publish_display 在解码结束时结算。
-             *   .nm 省 routing 只解一次、不再卸载：rev.bin 缓冲区所有权会被
-             *   RevIdx 接管，重复 load 会踩双重释放；这里只丢显示层拼接缓冲。 */
-            if (s->nm) {
-                src_free_disp(s);
-                s->has_features = 0;
-            } else if (src_unload(s)) {
-                s->loaded = 0;
-            }
+             * ★ P1-2：.nm 也允许卸载。rev.bin 的所有权在 P0-2 已明确：
+             *   Router 存活期间 routing_refs>0，这里不会走到卸载；Router
+             *   销毁后 RevIdx 已 munmap/清零，src_unload 只会释放未被接管的
+             *   nm_rev_file，重开时重新解压。 */
+            if (src_unload(s)) s->loaded = 0;
         }
         /* PBF 显示层：视口进省 ⇒ 后台线程异步解码（见 dmap_worker）。
          * 不再在主线程同步解码（旧逻辑会阻塞渲染 0.6~4.4s）。解码完成前
@@ -1513,15 +1580,30 @@ void mapset_ensure_loaded(MapSet *ms, int prov)
 
 void mapset_routing_pin(MapSet *ms)
 {
-    if (ms) ms->routing_pin = 1;
+    if (!ms) return;
+    if (!ms->routing_mtx) { ms->routing_refs++; return; }
+    sk_mutex_lock(ms->routing_mtx);
+    ms->routing_refs++;
+    sk_mutex_unlock(ms->routing_mtx);
+}
+
+void mapset_routing_unpin(MapSet *ms)
+{
+    if (!ms) return;
+    if (!ms->routing_mtx) {
+        if (ms->routing_refs > 0) ms->routing_refs--;
+        return;
+    }
+    sk_mutex_lock(ms->routing_mtx);
+    if (ms->routing_refs > 0) ms->routing_refs--;
+    sk_mutex_unlock(ms->routing_mtx);
 }
 
 void mapset_preload_all(MapSet *ms)
 {
     if (!ms) return;
-    /* 钉住所有省：worker 解压期间 UI 的 set_view 不能把它们卸掉。
-     * 一旦解开就保持常驻，下次算路不再重复付解压成本。 */
-    ms->routing_pin = 1;
+    /* 调用方必须已 mapset_routing_pin：worker 解压期间 UI 的 set_view
+     * 不能把它们卸掉。这里只负责解压，不再自行改 pin。 */
     for (int i = 0; i < ms->n; i++) {
         MapSrc *s = &ms->srcs[i];
         if (!s->loaded) s->loaded = (src_open_files(s) == 0);
@@ -1791,6 +1873,10 @@ int mapset_free(MapSet *ms)
         sk_mutex_destroy(ms->dmap_mtx);
         ms->dmap_mtx = NULL;
     }
+    if (ms->routing_mtx) {
+        sk_mutex_destroy(ms->routing_mtx);
+        ms->routing_mtx = NULL;
+    }
     for (int i = 0; i < ms->n; i++)
         src_close(&ms->srcs[i]);
     free(ms->srcs);
@@ -1829,88 +1915,104 @@ static const char *k_addr_schema =
     "CREATE INDEX IF NOT EXISTS alarm_latlon ON alarm(lat,lon);";
 
 /* 懒合并：全部已加载省的 address 子库 → 一份全国镜像（sqlite 文件字节）。
- * 失败返回 NULL（镜像字段保持 NULL，下次重试）。 */
+ * 失败返回 NULL（镜像字段保持 NULL，下次重试）。
+ * ★ lazy address：逐省 nm_address_load() → ATTACH → INSERT → DETACH，子库
+ *   内存只活一个省；sidecar 存在时 mapset_addr_image() 根本不会被调用，也就
+ *   不会解压任何 address 段。 */
 static const uint8_t *addr_build_image(MapSet *ms)
 {
-    /* 收集有 address 段的省 */
-    const NmFile **subs = NULL;
-    int n_sub = 0;
-    for (int i = 0; i < ms->n; i++) {
-        const NmFile *nf = ms->srcs[i].nm ? nm_address_find(ms->srcs[i].nm, "places.db") : NULL;
-        if (nf && nf->data && nf->size > 0) n_sub++;
-    }
-    if (n_sub == 0) return NULL;
-    subs = malloc((size_t)n_sub * sizeof(*subs));
-    if (!subs) return NULL;
-    int k = 0;
-    for (int i = 0; i < ms->n; i++) {
-        const NmFile *nf = ms->srcs[i].nm ? nm_address_find(ms->srcs[i].nm, "places.db") : NULL;
-        if (nf && nf->data && nf->size > 0) subs[k++] = nf;
-    }
-
     sqlite3 *db = NULL;
     int rc = sqlite3_open(":memory:", &db);
     if (rc != SQLITE_OK) {
         fprintf(stderr, "图集: 内嵌地名库合并失败: %s\n", db ? sqlite3_errmsg(db) : "?");
         if (db) sqlite3_close(db);
-        free(subs);
         return NULL;
     }
     sqlite3_exec(db, "PRAGMA journal_mode=OFF", NULL, NULL, NULL);
     sqlite3_exec(db, "PRAGMA synchronous=OFF", NULL, NULL, NULL);
 
     char *err = NULL;
-    if (sqlite3_exec(db, "BEGIN", NULL, NULL, &err) == SQLITE_OK &&
-        sqlite3_exec(db, k_addr_schema, NULL, NULL, &err) == SQLITE_OK) {
-        for (int i = 0; i < n_sub; i++) {
-            /* 子库镜像挂成只读 schema pN（buffer 交 sqlite 持有）。
-             * ★ deserialize 只能落在已 ATTACH 的 schema 上——先挂个 :memory:
-             *   占位再替换，否则直接踩空（实测段错误）。 */
-            uint8_t *copy = sqlite3_malloc64(subs[i]->size);
-            if (!copy) continue;
-            memcpy(copy, subs[i]->data, subs[i]->size);
-            char sname[32];
-            snprintf(sname, sizeof(sname), "p%d", i);
-            char att[64];
-            snprintf(att, sizeof(att), "ATTACH ':memory:' AS %s;", sname);
-            if (sqlite3_exec(db, att, NULL, NULL, NULL) != SQLITE_OK) {
-                sqlite3_free(copy);
-                fprintf(stderr, "图集: ATTACH %s 失败（跳过该省子库）\n", sname);
-                continue;
-            }
-            if (sqlite3_deserialize(db, sname, copy,
-                                    (sqlite3_int64)subs[i]->size,
-                                    (sqlite3_int64)subs[i]->size,
-                                    SQLITE_DESERIALIZE_FREEONCLOSE |
-                                    SQLITE_DESERIALIZE_READONLY) != SQLITE_OK) {
-                sqlite3_free(copy);
-                fprintf(stderr, "图集: %s 的内嵌子库镜像坏（跳过）\n", ms->srcs[i].name);
-                continue;
-            }
-            /* schema 一致 + id 全局唯一 ⇒ 三表直接 INSERT OR IGNORE */
-            const char *ins_sql[3] = {
-                "INSERT OR IGNORE INTO main.place SELECT * FROM %s.place;",
-                "INSERT OR IGNORE INTO main.gram  SELECT * FROM %s.gram;",
-                "INSERT OR IGNORE INTO main.alarm SELECT * FROM %s.alarm;",
-            };
-            for (int t = 0; t < 3; t++) {
-                char sql[128];
-                snprintf(sql, sizeof(sql), ins_sql[t], sname);
-                if (sqlite3_exec(db, sql, NULL, NULL, &err) != SQLITE_OK) {
-                    fprintf(stderr, "图集: 内嵌地名库并入失败（%s.%s）: %s\n",
-                            sname, t == 0 ? "place" : t == 1 ? "gram" : "alarm",
-                            err ? err : "?");
-                    sqlite3_free(err);
-                    err = NULL;
-                }
+    if (sqlite3_exec(db, "BEGIN", NULL, NULL, &err) != SQLITE_OK) {
+        fprintf(stderr, "图集: 内嵌地名库 BEGIN 失败: %s\n", err ? err : "?");
+        sqlite3_free(err);
+        sqlite3_close(db);
+        return NULL;
+    }
+    if (sqlite3_exec(db, k_addr_schema, NULL, NULL, &err) != SQLITE_OK) {
+        fprintf(stderr, "图集: 内嵌地名库建表失败: %s\n", err ? err : "?");
+        sqlite3_free(err);
+        sqlite3_close(db);
+        return NULL;
+    }
+
+    int n_sub = 0;
+    for (int i = 0; i < ms->n; i++) {
+        MapSrc *s = &ms->srcs[i];
+        if (!s->nm) continue;
+
+        NmFile nf;
+        if (nm_address_load(s->nm, "places.db", &nf) != 0) continue;
+        if (!nf.data || nf.size == 0) {
+            nmfile_release(&nf);
+            continue;
+        }
+
+        /* 子库镜像挂成只读 schema p（buffer 交 sqlite 持有）。
+         * ★ deserialize 只能落在已 ATTACH 的 schema 上——先挂个 :memory:
+         *   占位再替换，否则直接踩空（实测段错误）。 */
+        const sqlite3_int64 sub_sz = (sqlite3_int64)nf.size;
+        uint8_t *copy = sqlite3_malloc64(nf.size);
+        if (!copy) {
+            nmfile_release(&nf);
+            continue;
+        }
+        memcpy(copy, nf.data, nf.size);
+        nmfile_release(&nf);       /* 解压块只活到拷贝完成 */
+
+        if (sqlite3_exec(db, "ATTACH ':memory:' AS p;", NULL, NULL, NULL) != SQLITE_OK) {
+            sqlite3_free(copy);
+            fprintf(stderr, "图集: ATTACH p 失败（跳过 %s 子库）\n", s->name);
+            continue;
+        }
+        if (sqlite3_deserialize(db, "p", copy, sub_sz, sub_sz,
+                                SQLITE_DESERIALIZE_FREEONCLOSE |
+                                SQLITE_DESERIALIZE_READONLY) != SQLITE_OK) {
+            sqlite3_free(copy);
+            sqlite3_exec(db, "DETACH p", NULL, NULL, NULL);
+            fprintf(stderr, "图集: %s 的内嵌子库镜像坏（跳过）\n", s->name);
+            continue;
+        }
+
+        /* schema 一致 + id 全局唯一 ⇒ 三表直接 INSERT OR IGNORE */
+        const char *ins_sql[3] = {
+            "INSERT OR IGNORE INTO main.place SELECT * FROM p.place;",
+            "INSERT OR IGNORE INTO main.gram  SELECT * FROM p.gram;",
+            "INSERT OR IGNORE INTO main.alarm SELECT * FROM p.alarm;",
+        };
+        for (int t = 0; t < 3; t++) {
+            if (sqlite3_exec(db, ins_sql[t], NULL, NULL, &err) != SQLITE_OK) {
+                fprintf(stderr, "图集: 内嵌地名库并入失败（%s.%s）: %s\n",
+                        s->name, t == 0 ? "place" : t == 1 ? "gram" : "alarm",
+                        err ? err : "?");
+                sqlite3_free(err);
+                err = NULL;
             }
         }
-        sqlite3_exec(db, "COMMIT", NULL, NULL, NULL);
-    } else {
-        fprintf(stderr, "图集: 内嵌地名库建表失败: %s\n", err ? err : "?");
+        /* DETACH 同时关闭 p；FREEONCLOSE 释放 copy，峰值只保留一个子库。 */
+        sqlite3_exec(db, "DETACH p", NULL, NULL, NULL);
+        n_sub++;
     }
-    sqlite3_free(err);
-    free(subs);
+
+    if (sqlite3_exec(db, "COMMIT", NULL, NULL, &err) != SQLITE_OK) {
+        fprintf(stderr, "图集: 内嵌地名库 COMMIT 失败: %s\n", err ? err : "?");
+        sqlite3_free(err);
+        sqlite3_close(db);
+        return NULL;
+    }
+    if (n_sub == 0) {
+        sqlite3_close(db);
+        return NULL;
+    }
 
     /* 序列化成完整文件镜像（各消费端各自 deserialize 出独立连接，
      * 与 sidecar 的「标注+搜索双连接」约定一致） */
@@ -1971,6 +2073,35 @@ const char *mapset_edge_lanes(const MapSet *ms, int prov, uint32_t edge)
     uint32_t sid = sk_get_u32(s->lanes.data + (size_t)edge * 4);
     if (sid == 0 || sid >= s->lnp.n) return NULL;      /* 0 = 无车道信息；n 是含 id0 的计数 */
     return s->lnp.blob + s->lnp.off[sid];
+}
+
+/* 只读 tiles.bin 目录，返回 (tx,ty) 的边条数；0 = 该格没边/格子在索引外。 */
+static uint32_t tile_cnt_of(const NMBinFile *t, int tx, int ty)
+{
+    if (!t || !t->data || t->hdr.rec_count < 2) return 0;
+    const uint8_t *td = t->data;
+    uint32_t minx = sk_get_u32(td + TF_EDGE_OFF);
+    uint32_t miny = sk_get_u32(td + TF_EDGE_CNT);
+    uint32_t nx   = sk_get_u32(td + SK_TILE_REC_BYTES + TF_EDGE_OFF);
+    uint32_t ny   = sk_get_u32(td + SK_TILE_REC_BYTES + TF_EDGE_CNT);
+    if (nx == 0 || ny == 0 ||
+        tx < (int)minx || ty < (int)miny ||
+        tx >= (int)(minx + nx) || ty >= (int)(miny + ny))
+        return 0;
+    if ((uint64_t)nx * ny > t->hdr.rec_count - 2) return 0;
+    size_t k = ((size_t)(ty - (int)miny) * nx) + (tx - (int)minx);
+    return sk_get_u32(td + (2 + k) * SK_TILE_REC_BYTES + TF_EDGE_CNT);
+}
+
+int mapset_prov_tile_state(const MapSet *ms, int prov, int tx, int ty)
+{
+    if (!ms || prov < 0 || prov >= ms->n) return -1;
+    const MapSrc *s = &ms->srcs[prov];
+    const NMBinFile *t = NULL;
+    if (s->has_tiles_probe && s->tiles_probe.data) t = &s->tiles_probe;
+    else if (s->has_tiles && s->tiles.data) t = &s->tiles;
+    if (!t || t->hdr.rec_count < 2) return -1;
+    return tile_cnt_of(t, tx, ty) > 0 ? 1 : 0;
 }
 
 /* 按 tile 跨省查询。tiles.bin 的 payload 布局见 binfmt.h：

@@ -20,7 +20,9 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    /* .nm 现在按省 lazy：load 只取元数据，这里显式解开所有省再做原有断言。 */
+    /* .nm 现在按省 lazy：load 只取元数据，这里显式解开所有省再做原有断言。
+     * preload_all 不再自行改 pin，测试期间先钉住，避免 set_view 把省卸掉。 */
+    mapset_routing_pin(&ms);
     mapset_preload_all(&ms);
 
     printf("加载省数: %d\n", ms.n);
@@ -190,6 +192,8 @@ int main(int argc, char **argv)
     int32_t vb[4] = { ms.srcs[0].bbox[0], ms.srcs[0].bbox[1],
                       ms.srcs[0].bbox[2], ms.srcs[0].bbox[3] };  /* s w n e */
     mapset_set_view(&ms, vb);
+    /* 测试 pin 只保护这次 set_view；后面的 Router 会自己 pin。 */
+    mapset_routing_unpin(&ms);
     printf("set_view 后:\n");
     for (int i = 0; i < ms.n; i++) {
         const MapSrc *s = &ms.srcs[i];
@@ -239,11 +243,12 @@ int main(int argc, char **argv)
     printf("--- 路由搜索（北京内两点） ---\n");
     for (int i = 0; i < ms.n; i++) {
         const MapSrc *s = &ms.srcs[i];
-        printf("  [%d] has_tiles=%d tiles.rec=%llu edgelist.rec=%llu nm_rev_buf=%p len=%u\n",
+        printf("  [%d] has_tiles=%d tiles.rec=%llu edgelist.rec=%llu nm_rev=%p len=%u mapped=%d\n",
                i, s->has_tiles,
                (unsigned long long)s->tiles.hdr.rec_count,
                (unsigned long long)s->edgelist.hdr.rec_count,
-               s->nm_rev_buf, s->nm_rev_buf_len);
+               s->nm_rev_file.data, s->nm_rev_file.size,
+               s->nm_rev_file.mapped);
     }
     int route_fail = 0;
     {
@@ -288,6 +293,48 @@ int main(int argc, char **argv)
         } else {
             fprintf(stderr, "✗ router_create 失败\n");
             route_fail = 1;
+        }
+    }
+
+    /* P1-2：Router 销毁后 routing_refs 应归零，set_view 离开视口必须能
+     * 真正卸掉 .nm routing。卸不掉说明 pin 泄漏，浏览内存会永久停在高位。 */
+    {
+        int32_t far_vb[4] = { 0, 0, 10000000, 10000000 };  /* 远离被测省 */
+        mapset_set_view(&ms, far_vb);
+        if (ms.n > 0 && ms.srcs[0].loaded) {
+            fprintf(stderr, "✗ P1-2 卸载断言失败：Router 销毁后 set_view 未能卸载 %s\n",
+                    ms.srcs[0].name);
+            route_fail = 1;
+        } else {
+            printf("✓ P1-2 Router 销毁后 .nm routing 可被 set_view 卸载\n");
+            /* 卸载后重新进视口 + 再建 Router：验证 rev/nodes 的 mmap 所有权
+             * 转移没有留下双重释放或悬垂指针。 */
+            mapset_set_view(&ms, vb);
+            if (!ms.srcs[0].loaded) {
+                fprintf(stderr, "✗ P1-2 重载断言失败：set_view 回到省内未重新解压\n");
+                route_fail = 1;
+            } else {
+                RouteOpts opts2 = { .bidir = 0 };
+                Router *r2 = router_create(&ms, &opts2);
+                if (!r2) {
+                    fprintf(stderr, "✗ P1-2 重载后 router_create 失败\n");
+                    route_fail = 1;
+                } else {
+                    if (have_edge) {
+                        RouteResult rr2;
+                        RNode from = { 0, from_node };
+                        RNode to = { 0, first_to };
+                        int prc2 = router_plan(r2, from, to, &rr2);
+                        if (prc2 != 0 || !rr2.ok || rr2.total_m <= 0) {
+                            fprintf(stderr, "✗ P1-2 重载后一跳路由失败\n");
+                            route_fail = 1;
+                        }
+                        route_result_free(&rr2);
+                    }
+                    printf("✓ P1-2 卸载后重载 + Router 重建成功\n");
+                    router_destroy(r2);
+                }
+            }
         }
     }
 

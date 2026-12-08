@@ -56,6 +56,12 @@ typedef struct {
     int       dmap_progress;  /* 0..100，后台解码实时进度（dmap_inflight/排队期间有效） */
     NMBinFile tiles, edgelist;          /* 空间索引（可选） */
     int       has_tiles;
+    /* 轻量探针：只解压 tiles.bin（不含 edgelist），启动时就用它判断某省
+     * 在当前视口/查询点附近到底有没有边，避免 bbox 重叠就把整省 routing
+     * 解开。tiles.bin 很小（北京 29KB / 河北 274KB），常驻可接受。
+     * has_tiles_probe=0 时所有判定退回 bbox（旧行为）。 */
+    NMBinFile tiles_probe;
+    int       has_tiles_probe;
     int       loaded;       /* 本省份 mmap 是否已打开；mapset_set_view 按需置 1 / 清 0。
                              * 卸载只关文件、保留 name/dir/bbox/dup_of，省份下标恒定 */
     int       dup_of;       /* >=0：本省数据被 srcs[dup_of] 完全包含（同一份
@@ -92,20 +98,23 @@ typedef struct {
      * 给下面的 NMBinFile，disp tile 通过 nm_disp_decompress() 按需解压）。
      * s->dir 仍然是 .nm 文件所在的目录（disp.idx / t_X_Y.* 等查找路径）。 */
     NmMap    *nm;             /* nm_open() 句柄；NULL = 目录模式 */
-    /* 2e：.nm 模式下预解压的 rev.bin buffer（路由反向索引用）。
-     * NULL = 未解压（目录模式或 .nm 里没 rev.bin）。所有权：malloc，路由层 rev_load_mem 接管。 */
-    uint8_t  *nm_rev_buf;
-    uint32_t  nm_rev_buf_len;
+    /* 2e：.nm 模式下预解压的 rev.bin（路由反向索引用）。
+     * .data == NULL = 未解压（目录模式或 .nm 里没 rev.bin）。
+     * 所有权：首次反向搜索时整块转移给 RevIdx；mapped=1 的 mmap 由 rev_free
+     * munmap，malloc 缓冲由 rev_free free。 */
+    NmFile    nm_rev_file;
 } MapSrc;
 
 typedef struct {
     MapSrc *srcs;
     int     n, cap;
     int32_t bbox[4];       /* 全体省份的并集（e7） */
-    /* .nm 按省 lazy：首次算路后把所有省 routing 解开并常驻。
-     * set_view 见到 routing_pin=1 就不再卸载，保证跨省 A* 不会读到
-     * loaded=0 的省；浏览阶段（未算路）仍只加载视口内省份。 */
-    int     routing_pin;
+    /* .nm 按省 lazy：Router 存活期间把 routing 钉住，set_view 见到
+     * routing_refs>0 就不卸载，保证跨省 A* 不会读到 loaded=0 的省。
+     * Router 销毁后 refs 归零，浏览时恢复"只加载视口内省份"。
+     * 不在每个算路请求上另加 pin：pending 请求会被合并，按请求计数会漏。 */
+    int     routing_refs;
+    SkMutex *routing_mtx;      /* 保护 routing_refs（主线程 set_view vs 算路线程 pin/unpin） */
     /* ---- PBF 显示层按需解码 + LRU ----
      * pbf_dir：各省原始 PBF 所在目录（形如 sources/，内含 <省名>.osm.pbf）。
      * 为空则禁用 PBF 模式（显示层改由 disp tile 拼接提供）。 */
@@ -189,13 +198,14 @@ void mapset_prefetch_bbox(const int32_t vb[4], const MapPrefetch *pf,
 /* 按省下标确保该省已加载（maneuver/snap 访问特定省前调用，避免卸载后悬垂访问）。 */
 void mapset_ensure_loaded(MapSet *ms, int prov);
 
-/* .nm 按省 lazy：首次算路前把所有省 routing 解开，并置 routing_pin 让
- * set_view 之后不再卸载（跨省 A* 需要所有省同时可读）。重复调用是空操作。 */
+/* .nm 按省 lazy：首次算路前把所有省 routing 解开（跨省 A* 需要所有省同时
+ * 可读）。调用方必须已持有 routing 引用计数；本函数只负责解压/重复省检测。 */
 void mapset_preload_all(MapSet *ms);
 
-/* 只置 routing_pin，不立即解压：算路请求在主线程拍快照时先钉住省份，
- * 防止 worker 解压期间 UI 的 set_view 把省卸掉。 */
+/* routing 引用计数：Router 创建/算路请求在飞时 +1，销毁/请求结束时 -1。
+ * >0 时 set_view 不卸载任何省；归零后恢复浏览期按视口卸载。 */
 void mapset_routing_pin(MapSet *ms);
+void mapset_routing_unpin(MapSet *ms);
 
 /* 设置 PBF 显示层模式：pbf_dir 形如 "sources"（内含 <省名>.osm.pbf）。
  * 返回 0 = 成功；-1 = 目录不可用（调用方应继续用 disp tile 模式）。 */
@@ -251,5 +261,11 @@ int mapset_detail_prov(const MapSet *ms, int32_t lat_e7, int32_t lon_e7,
  * ------------------------------------------------------------------------- */
 typedef void (*MapsetTileFn)(const MapSrc *s, uint32_t from_node, uint32_t edge_idx, void *ud);
 int  mapset_query_tile(const MapSet *ms, int tx, int ty, MapsetTileFn fn, void *ud);
+
+/* 某省在 Z14 tile (tx,ty) 是否有边：1=有，0=没有，-1=该省还没有索引
+ * （未加载且无探针，调用方应退回 bbox/ensure_loaded 旧逻辑）。 */
+int  mapset_prov_tile_state(const MapSet *ms, int prov, int tx, int ty);
+
+
 
 #endif

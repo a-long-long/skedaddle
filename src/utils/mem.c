@@ -4,6 +4,10 @@
 #include <malloc.h>
 #include <stdio.h>
 
+#if !defined(_WIN32)
+#include <sys/mman.h>
+#endif
+
 /* 必须在任何业务分配之前生效，所以用构造函数（优先级 101，早于大多数库）。
  *
  * ★ 只在"参数确实存在"的平台编译：mallopt/M_MMAP_THRESHOLD 是 glibc 的
@@ -31,4 +35,14 @@ int sk_munmap(void *addr, size_t len)
 {
     sk_unmap_file(addr, len);
     return 0;
+}
+
+void sk_mmap_willneed(void *addr, size_t len)
+{
+    if (!addr || len == 0) return;
+#if !defined(_WIN32)
+    (void)madvise(addr, len, MADV_WILLNEED);
+#else
+    (void)addr; (void)len;
+#endif
 }
