@@ -38,6 +38,8 @@ typedef struct {
     double     cached_zoom;
     int        cached_kindmax;
     int        cached_poi;       /* 上次查询时 show_poi 的值 */
+    int        cached_topn;      /* 上次查询的 Top-N（zoom 策略会换档） */
+    int        cached_detail_pct;/* 上次查询的细节档（POI 半径会跟着换档） */
     int        loaded;
     /* 外部 POI（设置 poi_source=1 时启用）：CSV 在 init 时整表载入内存，
        视口过滤后与 SQL 结果按 weight 合并取 Top-N。只接管"设施 POI"

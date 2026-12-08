@@ -1,12 +1,17 @@
 #include "render/trackdraw.h"
+#include "render/zoom_policy.h"
 
 #include <stdlib.h>
 #include <math.h>
 
-/* 轨迹线宽：与 paint_route 同思路（远了细一点）。 */
+/* 轨迹线宽：基档与 paint_route 同思路（远了细一点），
+ * z14 起再乘统一细节系数，和 POI/道路宽度同步换档。 */
 static int track_width(const MapView *v)
 {
-    return v->zoom >= 13.0 ? 4 : (v->zoom >= 11.0 ? 3 : 2);
+    ZoomPolicy zp;
+    zoom_policy_for(v->zoom, &zp);
+    int base = v->zoom >= 13.0 ? 4 : (v->zoom >= 11.0 ? 3 : 2);
+    return zoom_scaled_width(base, zp.detail_pct);
 }
 
 int paint_tracks(Raster *rs, const MapView *v, const GpxStore *g)

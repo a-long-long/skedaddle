@@ -7,6 +7,7 @@
 
 #include "render/paint.h"
 #include "render/raster.h"
+#include "render/zoom_policy.h"
 #include "route/maneuver.h"
 
 /* 段的两端点 + 颜色。0 = 未走（蓝），1 = 已走过（灰） */
@@ -49,7 +50,10 @@ int paint_route(Raster *rs, const MapView *v,
                 int width, int done_seg, double done_t)
 {
     if (!rs || !v || n < 2) return 0;
+    ZoomPolicy zp;
+    zoom_policy_for(v->zoom, &zp);
     if (width <= 0) width = v->zoom >= 13.0 ? 6 : (v->zoom >= 11.0 ? 4 : 3);
+    width = zoom_scaled_width(width, zp.detail_pct);
 
     /* 投影一次，两遍复用（白描边 + 彩芯）。逐段重复投影会把三角函数
        算两遍，长途路线几万段时不划算。 */

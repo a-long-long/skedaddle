@@ -1,5 +1,6 @@
 #include "render/paint.h"
 #include "render/band.h"
+#include "render/zoom_policy.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -352,7 +353,8 @@ static int seqlabel_cmp(const void *a, const void *b)
  *   ctx：渲染上下文（串行模式下用于路名收集）。 */
 static void road_emit(Raster *rs, const MvProj *P,
                       const NMBinFile *edges, const NamePool *np,
-                      DedupSet *dd, double zoom, int W, int H, int margin,
+                      DedupSet *dd, double zoom, int detail_pct,
+                      int W, int H, int margin,
                       uint64_t ne, const uint32_t *ccls, int eff_max,
                       const uint8_t *xl, uint32_t seq,
                       int count, RoadSink *sink, PaintStats *st,
@@ -402,7 +404,8 @@ static void road_emit(Raster *rs, const MvProj *P,
     }
 
     const Style *s = &kStyle[cls > 4 ? 4 : cls];
-    int width = (zoom < 12.5) ? 1 : s->width;
+    /* z<12.5 仍退化成单像素（回归锚点）；高倍档按统一 detail_pct 加粗。 */
+    int width = (zoom < 12.5) ? 1 : zoom_scaled_width(s->width, detail_pct);
     dst->drawn++;
     /* 退化成一个像素的段：若紧邻的上一条落在同一像素且同等级，再画一次是
        纯浪费（z9 一帧 59 万条里 67% 是这种段）。只认"紧邻的前一条"是刻意的
@@ -469,6 +472,9 @@ static void paint_roads_tiled(Raster *rs, const MapView *v,
         ccls[k] = raster_rgb(rs, kStyle[k].r, kStyle[k].g, kStyle[k].b);
 
     double zoom = v->zoom;
+    ZoomPolicy zp;
+    zoom_policy_for(zoom, &zp);
+    int detail_pct = zp.detail_pct;
     int W = v->w, H = v->h;
     const int margin = 64;
     uint64_t nn = nodes->hdr.rec_count, ne = edges->hdr.rec_count;
@@ -508,7 +514,8 @@ static void paint_roads_tiled(Raster *rs, const MapView *v,
                 const uint8_t *xl = edgelist->data +
                                     (size_t)off * SK_XL2_BYTES;
                 for (uint32_t k = 0; k < cnt; k++, xl += SK_XL2_BYTES) {
-                    road_emit(rs, P, edges, np, ddt, zoom, W, H, margin, ne,
+                    road_emit(rs, P, edges, np, ddt, zoom, detail_pct,
+                              W, H, margin, ne,
                               ccls, eff_max, xl, 0, 1, NULL, st, 0, 0, 0, 0, ctx);
                 }
             }
@@ -564,7 +571,8 @@ static void paint_roads_tiled(Raster *rs, const MapView *v,
                 }
 
                 const Style *s = &kStyle[cls > 4 ? 4 : cls];
-                int width = (zoom < 12.5) ? 1 : s->width;
+                int width = (zoom < 12.5) ? 1
+                            : zoom_scaled_width(s->width, detail_pct);
                 raster_thick_line(rs, x0, y0, x1, y1, width,
                                   ccls[cls > 4 ? 4 : cls]);
                 st->drawn++;
@@ -613,6 +621,7 @@ typedef struct {
     const NMBinFile *edgelist;
     const NamePool  *np;
     double           zoom;
+    int              detail_pct;
     int              W, H, margin;
     uint64_t         ne;
     uint32_t         ccls[5];
@@ -637,8 +646,8 @@ static void roads_task(void *arg, int tid)
     for (uint32_t k = 0; k < n; k++) {
         const RoadItem *it = &s_rbkt[tid][k];
         const uint8_t *xl = j->edgelist->data + (size_t)it->idx * SK_XL2_BYTES;
-        road_emit(rs, &j->P, j->edges, j->np, NULL, j->zoom, j->W, j->H,
-                  j->margin, j->ne, j->ccls, j->eff_max, xl, it->seq,
+        road_emit(rs, &j->P, j->edges, j->np, NULL, j->zoom, j->detail_pct,
+                  j->W, j->H, j->margin, j->ne, j->ccls, j->eff_max, xl, it->seq,
                   it->main_b, &j->sinks[tid], st, tid, j->nb, j->cy0, j->cyh,
                   NULL /* 并行模式：路名走 sink，不用 ctx */);
     }
@@ -659,6 +668,9 @@ static int paint_roads_banded(Raster *rs, const MapView *v,
     if (!tile_range(tiles, v, &tr)) return 0;
 
     double zoom = v->zoom;
+    ZoomPolicy zp;
+    zoom_policy_for(zoom, &zp);
+    int detail_pct = zp.detail_pct;
     int W = v->w, H = v->h;
     const int margin = 64;
     uint64_t ne = edges->hdr.rec_count;
@@ -743,6 +755,7 @@ static int paint_roads_banded(Raster *rs, const MapView *v,
     job.edgelist = edgelist;
     job.np = np;
     job.zoom = zoom;
+    job.detail_pct = detail_pct;
     job.W = W; job.H = H; job.margin = margin;
     job.ne = ne;
     for (int k = 0; k < 5; k++)
@@ -819,6 +832,9 @@ void paint_roads(Raster *rs, const MapView *v,
 
     int W = v->w, H = v->h;
     const int margin = 64;   /* 允许端点在视口外一点，避免边缘的路突然断掉 */
+    ZoomPolicy zp;
+    zoom_policy_for(v->zoom, &zp);
+    int detail_pct = zp.detail_pct;
 
     /* 投影快照：本 pass 内视口不变，循环里用 mv_proj() 免去每次的缓存键比对 */
     MvProj Pstore, *P = &Pstore;
@@ -882,7 +898,8 @@ void paint_roads(Raster *rs, const MapView *v,
             const Style *s = &kStyle[cls > 4 ? 4 : cls];
             /* 缩小到全省/全市时，粗线把画面糊成色块且每条要画 5 次；
                直接退化为 1 像素，帧时间降一个数量级 */
-            int width = (v->zoom < 12.5) ? 1 : s->width;
+            int width = (v->zoom < 12.5) ? 1
+                        : zoom_scaled_width(s->width, detail_pct);
             raster_thick_line(rs, x0, y0, x1, y1, width,
                               raster_rgb(rs, s->r, s->g, s->b));
             st->drawn++;
@@ -1423,7 +1440,8 @@ typedef struct {
 
 /* 画一条线（折线）。与面同样的约定：筛选全在函数内做，两条路径共用。 */
 static void line_emit(Raster *rs, const LineCtx *c, uint64_t i,
-                      const int32_t *lb, double zoom, int count, PaintStats *st)
+                      const int32_t *lb, double zoom, int detail_pct,
+                      int count, PaintStats *st)
 {
     static __thread PaintStats s_dummy;
     PaintStats *dst = count ? st : &s_dummy;
@@ -1464,8 +1482,8 @@ static void line_emit(Raster *rs, const LineCtx *c, uint64_t i,
 
     uint8_t cr, cg, cb, width;
     switch (cls) {
-    case RC_RAIL:  cr = 120; cg = 120; cb = 132; width = (zoom < 12.5) ? 1 : 2; break;
-    case RC_WATER: cr = 150; cg = 195; cb = 230; width = (zoom < 12.5) ? 1 : 2; break;
+    case RC_RAIL:  cr = 120; cg = 120; cb = 132; width = (zoom < 12.5) ? 1 : zoom_scaled_width(2, detail_pct); break;
+    case RC_WATER: cr = 150; cg = 195; cb = 230; width = (zoom < 12.5) ? 1 : zoom_scaled_width(2, detail_pct); break;
     default:       cr = 202; cg = 199; cb = 190; width = 1; break;  /* RC_PATH */
     }
     uint32_t col = raster_rgb(rs, cr, cg, cb);
@@ -1497,6 +1515,7 @@ typedef struct {
     const LineCtx *ctx;
     const int32_t *lball;
     double         zoom;
+    int            detail_pct;
     PaintStats     st[SK_BAND_MAX];
 } LinesJob;
 
@@ -1512,7 +1531,8 @@ static void lines_task(void *arg, int tid)
         uint32_t v = b[k];
         uint32_t i = v & 0x7fffffffu;
         int is_main = (v & 0x80000000u) != 0;
-        line_emit(rs, j->ctx, i, j->lball + (size_t)i * 4, j->zoom, is_main, st);
+        line_emit(rs, j->ctx, i, j->lball + (size_t)i * 4,
+                  j->zoom, j->detail_pct, is_main, st);
     }
 }
 
@@ -1554,6 +1574,9 @@ static int paint_lines_banded(Raster *rs, const LineCtx *ctx, int32_t *lball,
     job.ctx = ctx;
     job.lball = lball;
     job.zoom = zoom;
+    ZoomPolicy zp;
+    zoom_policy_for(zoom, &zp);
+    job.detail_pct = zp.detail_pct;
     band_run(&bv, lines_task, &job);
 
     for (int t = 0; t < bv.n; t++)
@@ -1613,6 +1636,9 @@ int paint_lines(Raster *rs, const MapView *v,
     int32_t vla0 = (int32_t)(la0 * 1e7), vla1 = (int32_t)(la1 * 1e7);
     int32_t vlo0 = (int32_t)(lo0 * 1e7), vlo1 = (int32_t)(lo1 * 1e7);
     double zoom = v->zoom;
+    ZoomPolicy zp;
+    zoom_policy_for(zoom, &zp);
+    int detail_pct = zp.detail_pct;
 
     LineCtx lc;
     lc.P = &P;
@@ -1636,7 +1662,8 @@ int paint_lines(Raster *rs, const MapView *v,
 
     /* 同上：不清零，多省循环时跨省累加。 */
     for (uint64_t i = 0; i < nl; i++)
-        line_emit(rs, &lc, i, bb ? bb + (size_t)i * 4 : NULL, zoom, 1, st);
+        line_emit(rs, &lc, i, bb ? bb + (size_t)i * 4 : NULL,
+                  zoom, detail_pct, 1, st);
     return 0;
 }
 

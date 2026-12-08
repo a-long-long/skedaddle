@@ -1,5 +1,6 @@
 #include "render/labels.h"
 #include "render/band.h"
+#include "render/zoom_policy.h"
 #include "search/search.h"
 #include "utils/sqlite_mem.h"
 
@@ -259,7 +260,8 @@ static int lord_cmp(const void *a, const void *b)
     return x->seq - y->seq;
 }
 
-static int refresh_items(LabelCache *lc, const MapView *v, int show_poi)
+static int refresh_items(LabelCache *lc, const MapView *v, int show_poi,
+                         const ZoomPolicy *zp)
 {
     double bb[4];
     mv_visible_bbox(v, bb);
@@ -269,6 +271,8 @@ static int refresh_items(LabelCache *lc, const MapView *v, int show_poi)
     lc->cached_kindmax = kind_max;
     lc->cached_zoom = v->zoom;
     lc->cached_poi = show_poi;
+    lc->cached_topn = zp->label_top_n;
+    lc->cached_detail_pct = zp->detail_pct;
     lc->cached_poi_source = lc->poi_source;
     memcpy(lc->cached_bb, bb, sizeof(bb));
 
@@ -310,7 +314,7 @@ static int refresh_items(LabelCache *lc, const MapView *v, int show_poi)
      * 村名/POI 全截断，只剩城区街道名 ⇒ 文字挤在城区的那一半。
      * z<14 放宽到 1200；z>=14（500 米档）维持 400，出图逐字节不变。 */
     sqlite3_bind_int(st, 5, kind_max);
-    sqlite3_bind_int(st, 6, v->zoom < 14.0 ? 1200 : 400);
+    sqlite3_bind_int(st, 6, zp->label_top_n);
     /* kind 11（设施 POI）的 SQL 层排除：POI 总开关关闭，或 POI 来源切到
      * 外部文件（设施层由外部 CSV 接管，内置的不能再占 Top-N 名额）。
      * 行政地名（kind 1~10）不受 poi_source 影响，始终查地名库。 */
@@ -346,7 +350,7 @@ ext_merge:
        show_poi 关闭或 zoom<13（kind 11 本就不可见）时不加——?7 已把
        设施层整个排除，这里保持同口径。 */
     if (lc->poi_source == 1 && show_poi && kind_max >= 11) {
-        int limit = v->zoom < 14.0 ? 1200 : 400;
+        int limit = zp->label_top_n;
         int added = 0;
         for (int i = 0; i < lc->n_ext; i++) {
             const LabelItem *e = &lc->ext[i];
@@ -530,7 +534,7 @@ static void shape_fill(Raster *rs, int x, int y, int t, PoiShape sh, uint32_t c)
  *   z>=17   → 6   要素稀疏，读得清优先于占得少
  * 进程内只读一次环境变量；半径在决策期（主线程）算好、随命令下发，
  * worker 不碰 env/static，无竞态。 */
-static int poi_radius_for_zoom(double zoom)
+static int poi_radius_for_zoom(double zoom, const ZoomPolicy *zp)
 {
     static int forced = -1;
     if (forced < 0) {
@@ -543,9 +547,10 @@ static int poi_radius_for_zoom(double zoom)
         forced = v;                     /* 0 = 未设置，走缩放分档 */
     }
     if (forced > 0) return forced;
-    if (zoom < 15.0) return 4;
-    if (zoom < 17.0) return 5;
-    return 6;
+    /* 基档仍是 4/5/6（z<14 的策略 detail_pct=100 ⇒ 逐字节兼容）；
+     * z14 起按统一细节系数放大图标，让"显示大小"和"显示数量"同步换档。 */
+    int base = (zoom < 15.0) ? 4 : (zoom < 17.0 ? 5 : 6);
+    return zoom_scaled_radius(base, zp->detail_pct);
 }
 
 /* 画一个 POI 标记：深灰描边 + 白底 + 类别色芯，紧贴 (x,y) 坐标点。
@@ -695,15 +700,21 @@ void paint_place_labels(Raster *rs, const MapView *v,
     double bb[4];
     mv_visible_bbox(v, bb);
     int kind_max = kind_max_for_zoom(v->zoom);
+    ZoomPolicy zp;
+    zoom_policy_for(v->zoom, &zp);
 
     /* 缩放显式判据：跨度比在连续小步缩放时可能被平移抵消，缓存里留着
-     * 旧视口的 Top-N，投影到新视口就整体偏到一边。 */
+     * 旧视口的 Top-N，投影到新视口就整体偏到一边。
+     * 策略档位（Top-N / detail_pct）也要单独判：z14/16/18 换档时跨度变化
+     * 可能不足 20%，但候选集已经该换了。 */
     if (!lc->loaded || lc->cached_kindmax != kind_max ||
+        lc->cached_topn != zp.label_top_n ||
+        lc->cached_detail_pct != zp.detail_pct ||
         fabs(v->zoom - lc->cached_zoom) >= 0.25 ||
         lc->cached_poi != show_poi ||               /* 面板/菜单开关切换须重查 */
         lc->cached_poi_source != lc->poi_source ||  /* POI 来源切换须重查 */
         bbox_moved_far(lc->cached_bb, bb)) {
-        if (refresh_items(lc, v, show_poi) != 0) return;
+        if (refresh_items(lc, v, show_poi, &zp) != 0) return;
     }
 
     memset(g_grid, 0, sizeof(g_grid));
@@ -711,7 +722,7 @@ void paint_place_labels(Raster *rs, const MapView *v,
     s_lcmd_n = 0;                 /* 命令缓冲每帧重用 */
     /* POI 半径在决策期一次算好随命令下发：worker 不再碰"读 env → 写 static"
      * 的懒初始化（竞态随之消失），LCMD_POI 的 R 字段只读。 */
-    int poi_R = poi_radius_for_zoom(v->zoom);
+    int poi_R = poi_radius_for_zoom(v->zoom, &zp);
 
     /* ★ 1/2/5/10 公里等中低 zoom 才有「区域名」层：市/区名用大字、镇名加白描边，
      *   与 POI 小字拉开视觉层级。旧实现把 kind 1~2 的行政区名和村名/POI 画成
@@ -875,6 +886,9 @@ void paint_road_labels(Raster *rs, const MapView *v, Font *font,
 
     const RoadLabel *lbl; int n;
     road_labels_get_ctx(ctx, &lbl, &n);
+    ZoomPolicy zp;
+    zoom_policy_for(v->zoom, &zp);
+    if (zp.road_label_cap == 0) return;
 
     memset(g_grid, 0, sizeof(g_grid));
     grid_for_font(font, v->w, v->h);
@@ -918,6 +932,7 @@ void paint_road_labels(Raster *rs, const MapView *v, Font *font,
                       70, 80, 110, 0, 0, 0) != 0)
             break;                          /* OOM：这帧余下路名不画 */
         drawn++;
+        if (zp.road_label_cap > 0 && drawn >= zp.road_label_cap) break;
     }
     label_flush(rs);
     if (st) st->road_labels_drawn = drawn;

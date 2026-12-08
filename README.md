@@ -140,6 +140,9 @@ QT_QPA_PLATFORM=offscreen ./build/skedaddle --shot=x.png # 无人值守出图
 `.nm` 图集按省延迟解压：启动只读元数据和 TOC，首次进入视口的省份才解开
 `nodes/edges/tiles/路名池`；首次算路会解开全部省并常驻，保证跨省 A* 可读。
 
+渲染细节按 zoom 联动：`z14/16/18` 换档时道路、POI、路线与轨迹尺寸放大，
+地名候选数与路名上限同步调整；`z<14` 保持历史行为（回归阈值不变）。
+
 要点（踩过的坑）：
 
 - **像素格式 + alpha**：C 核心 `raster_rgb()` 只写 RGB、`QImage` 用
