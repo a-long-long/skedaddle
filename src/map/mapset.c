@@ -590,56 +590,33 @@ static int src_open_from_nm(MapSrc *s, const char *nm_path)
 
     /* 2e：edge tiles（tiles.bin + edgelist.bin）—— 路由吸附依赖
      * tile_prov_count / mapset_query_tile 用 s->tiles 找 Z14 瓦片内节点。
-     * 注意：nm_pack 把 tiles/edgelist 归 disp 段（不是 routing），按需解压。 */
+     * 注意：nm_pack 把 tiles/edgelist 归 disp 段（不是 routing），按需解压；
+     * 文件 payload 自身还可能带 NMBIN_FLAG_ZSTD，必须走 nm_disp_load_nmbin
+     * 解内层，不能直接把 tbuf+512 当记录区（以前这里把 zstd 帧当网格参数，
+     * tiles_index_ok 必败 ⇒ has_tiles=0 ⇒ coverage 报 UNKNOWN）。 */
     s->has_tiles = 0;
+    memset(&s->tiles, 0, sizeof(s->tiles));
+    memset(&s->edgelist, 0, sizeof(s->edgelist));
     {
-        uint8_t *tbuf = NULL; uint32_t tlen = 0;
-        uint8_t *ebuf = NULL; uint32_t elen = 0;
-        if (nm_disp_decompress(nm, "tiles.bin", &tbuf, &tlen) == 0
-            && nm_disp_decompress(nm, "edgelist.bin", &ebuf, &elen) == 0) {
-            /* buffer 含 NAVMBIN 头（512B 元数据区）。复制 payload 到独立 malloc buffer，
-             * 让 nmbin_close 正常 free（不能直接拿 buffer+512 当 data，否则头 512B 泄漏）。 */
-            static const char MAGIC[8] = "NAVMBIN\x01";
-            size_t min_meta = 128 + 16 * 24;
-            int t_ok = 0, e_ok = 0;
-            if (tlen >= min_meta + 8 && memcmp(tbuf, MAGIC, 8) == 0) {
-                uint32_t rec_count = *(uint32_t *)(tbuf + 20);
-                size_t payload = tlen - min_meta;
-                uint8_t *pc = malloc(payload);
-                if (pc) {
-                    memcpy(pc, tbuf + min_meta, payload);
+        NMBinFile tnb, enb;
+        memset(&tnb, 0, sizeof(tnb));
+        memset(&enb, 0, sizeof(enb));
+        if (nm_disp_load_nmbin(nm, "tiles.bin", &tnb) == 0) {
+            if (nm_disp_load_nmbin(nm, "edgelist.bin", &enb) == 0) {
+                s->tiles = tnb;
+                s->edgelist = enb;
+                if (tiles_index_ok(&s->tiles)) {
+                    s->has_tiles = 1;
+                } else {
+                    nmbin_close(&s->tiles);
+                    nmbin_close(&s->edgelist);
                     memset(&s->tiles, 0, sizeof(s->tiles));
-                    s->tiles.data = pc;
-                    s->tiles.data_len = payload;
-                    s->tiles.hdr.rec_count = rec_count;
-                    s->tiles.hdr.rec_size = SK_TILE_REC_BYTES;
-                    s->tiles.mapped = 0;
-                    t_ok = 1;
-                }
-            }
-            if (elen >= min_meta + 8 && memcmp(ebuf, MAGIC, 8) == 0) {
-                uint32_t rec_count = *(uint32_t *)(ebuf + 20);
-                size_t payload = elen - min_meta;
-                uint8_t *pc = malloc(payload);
-                if (pc) {
-                    memcpy(pc, ebuf + min_meta, payload);
                     memset(&s->edgelist, 0, sizeof(s->edgelist));
-                    s->edgelist.data = pc;
-                    s->edgelist.data_len = payload;
-                    s->edgelist.hdr.rec_count = rec_count;
-                    s->edgelist.hdr.rec_size = SK_XL2_BYTES;
-                    s->edgelist.mapped = 0;
-                    e_ok = 1;
                 }
-            }
-            if (t_ok && e_ok && tiles_index_ok(&s->tiles)) {
-                s->has_tiles = 1;
             } else {
-                if (t_ok) nmbin_close(&s->tiles);
-                if (e_ok) nmbin_close(&s->edgelist);
+                nmbin_close(&tnb);
             }
         }
-        free(tbuf); free(ebuf);   /* 无论成功失败都 free 原始 buffer（payload 已复制） */
     }
 
     /* 2e：rev.bin 预解压（路由反向索引用，跳过 rev_build_mem 的 300ms 构建） */
