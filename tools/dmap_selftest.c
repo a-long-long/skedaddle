@@ -238,10 +238,11 @@ int main(int argc, char **argv)
         if (!s->loaded) {
             printf("ASSERT-FAIL  视口回省后未重新打开（loaded=0）\n"); bad++;
         }
-        if (!s->dmap_inflight) {
-            /* 机器快到解码已在本次 set_view 内完成（无锁同步路径）：
-             * 本条依赖"在途"窗口，跳过而不误判。 */
-            printf("SKIP  解码未在途（已同步完成），跳过「在途卸载」判据\n");
+        if (!s->dmap_inflight || mapset_dmap_progress(&ms, prov) >= 100) {
+            /* 机器快到解码已在本次 set_view 内完成（无锁同步路径），或
+             * worker 已解完但主线程还没 publish：本条依赖真正的“在途”
+             * 窗口（进度 <100），跳过而不误判。 */
+            printf("SKIP  解码未在途（已同步完成/待发布），跳过「在途卸载」判据\n");
         } else {
             /* ③ 在途时立刻把视口挪走：src_unload 必须**推迟**，loaded 保持 1。 */
             mapset_set_view(&ms, far_vb);

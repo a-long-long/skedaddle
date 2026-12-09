@@ -403,8 +403,8 @@ static int v3_build_section_toc(FILE *fp, size_t flen, const NmDirEnt *de,
 
 /* v3 主路径：fp 已打开且已读 128B header（hdr 指向 128B buffer），flen 为文件长度。
  * 不再依赖整文件 mmap，而是按偏移 fread 各段元数据 + 数据。 */
-static int nm_open_v3(FILE *fp, const uint8_t *hdr, size_t flen, NmMap *out,
-                      const char *tmp_dir, uint32_t mmap_threshold,
+static int nm_open_v3(const char *path, FILE *fp, const uint8_t *hdr, size_t flen,
+                      NmMap *out, const char *tmp_dir, uint32_t mmap_threshold,
                       unsigned flags, char *err, size_t err_sz)
 {
     /* header CRC（OBF 式打开即校验；损坏文件在门口报错） */
@@ -446,13 +446,20 @@ static int nm_open_v3(FILE *fp, const uint8_t *hdr, size_t flen, NmMap *out,
         if (v3_build_section_toc(fp, flen, &dr, &out->routing_toc,
                                  &out->n_routing_toc, err, err_sz) != 0)
             return -1;
-    } else if (v3_load_mem_section(fp, flen, &dr, &out->routing, &out->n_routing,
-                                   tmp_dir, mmap_threshold, err, err_sz) != 0)
-        return -1;
-    if (has_contour &&
-        v3_load_mem_section(fp, flen, &dc, &out->contour, &out->n_contour,
-                            tmp_dir, mmap_threshold, err, err_sz) != 0)
-        return -1;
+    } else {
+        if (dr.size >= 1024u * 1024u)
+            sk_prefetch_file_range(path, dr.offset, dr.size);
+        if (v3_load_mem_section(fp, flen, &dr, &out->routing, &out->n_routing,
+                                tmp_dir, mmap_threshold, err, err_sz) != 0)
+            return -1;
+    }
+    if (has_contour) {
+        if (dc.size >= 1024u * 1024u)
+            sk_prefetch_file_range(path, dc.offset, dc.size);
+        if (v3_load_mem_section(fp, flen, &dc, &out->contour, &out->n_contour,
+                                tmp_dir, mmap_threshold, err, err_sz) != 0)
+            return -1;
+    }
     /* address 段（可选）。默认保持“打开即全解压”，兼容工具/校验；
      * 交互前端用 NM_OPEN_LAZY_ADDRESS 只建 TOC，等 sidecar 确实缺失时再
      * 由 nm_address_load() 逐省解压——sidecar 存在时连解压都不做。 */
@@ -461,9 +468,13 @@ static int nm_open_v3(FILE *fp, const uint8_t *hdr, size_t flen, NmMap *out,
             if (v3_build_section_toc(fp, flen, &da, &out->address_toc,
                                      &out->n_address_toc, err, err_sz) != 0)
                 return -1;
-        } else if (v3_load_mem_section(fp, flen, &da, &out->address, &out->n_address,
-                                       tmp_dir, mmap_threshold, err, err_sz) != 0)
-            return -1;
+        } else {
+            if (da.size >= 1024u * 1024u)
+                sk_prefetch_file_range(path, da.offset, da.size);
+            if (v3_load_mem_section(fp, flen, &da, &out->address, &out->n_address,
+                                    tmp_dir, mmap_threshold, err, err_sz) != 0)
+                return -1;
+        }
     }
 
     /* disp 段：只建 TOC，不解压（O(文件数)，不再全段扫描帧头） */
@@ -663,7 +674,7 @@ int nm_open_ex(const char *path, NmMap *out, unsigned flags,
     /* 默认阈值：1MB 以上走 mmap 路径 */
     uint32_t threshold = 1u * 1024 * 1024;
 
-    int rc = nm_open_v3(fp, hdr, flen, out,
+    int rc = nm_open_v3(path, fp, hdr, flen, out,
                         out->tmp_dir[0] ? out->tmp_dir : NULL,
                         threshold, flags, err, err_sz);
     fclose(fp);
@@ -813,6 +824,11 @@ static int nm_toc_load(const NmMap *m, const NmToc *t, NmFile *out,
 
     FILE *fp = fopen(m->nm_path, "rb");
     if (!fp) return -1;
+
+    /* P4：大 zstd 帧先给 OS 一个顺序预读提示（Windows PrefetchVirtualMemory /
+     * Linux fadvise / macOS F_RDADVISE）。小帧不打扰，避免每 tile 一次映射。 */
+    if (t->zstd_size >= 256u * 1024u)
+        sk_prefetch_file_range(m->nm_path, t->zstd_offset, t->zstd_size);
 
     /* 大文件走流式解压到临时文件 + mmap：避免 121MB 全量 malloc。
      * 用 .load 后缀与 nm_wrap_to_nmbin_mmap 的 .payload 区分，重开时互不截断。 */

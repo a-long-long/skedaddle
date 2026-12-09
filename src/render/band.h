@@ -52,4 +52,8 @@ int  band_auto_count(void);
 /* 按当前配置决定实际带数：处理 SKEDADDLE_BANDS 的三种取值。 */
 int  band_pick_count(void);
 
+/* 交互期（拖动/滚轮/旋转）强制串行：低配 Windows 上每帧每阶段
+ * CreateThread 的常数开销比多带收益更贵，且交互帧本来就要降质。 */
+void band_set_interactive(int on);
+
 #endif /* SKEDADDLE_RENDER_BAND_H */

@@ -109,6 +109,14 @@ typedef struct {
     int           route_profile;
     int           unit_system;
     int           dragging;
+    /* 交互期（拖动/滚轮/旋转）降质：由 Qt 画布置位，paint_frame 据此跳过
+     * 标注/等高线/线要素、压低道路 LOD、强制串行、阻止省份卸载抖动。
+     * interact_until_ms 只给滚轮用（没有 release 事件），到点自动恢复全质。 */
+    int           interacting;
+    /* 只影响绘制质量（SKEDADDLE_LOWQ / 自检），不改变“是否真的在交互”，
+     * 也不阻止新省加载。 */
+    int           force_lowq;
+    uint64_t      interact_until_ms;
     int           last_x, last_y;
     int           down_x, down_y;
     char          status[256];

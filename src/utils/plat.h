@@ -66,6 +66,12 @@ int sk_rename(const char *from, const char *to);
 void *sk_map_file(const char *path, size_t *out_len);
 void  sk_unmap_file(void *addr, size_t len);
 
+/* 顺序预读文件区间（P4）。只给 OS 一个“即将按顺序读这段”的提示，失败
+ * 不影响正确性：Windows 走 PrefetchVirtualMemory（动态解析，Vista 无此 API
+ * 时静默降级），Linux 走 posix_fadvise(WILLNEED)，macOS 走 F_RDADVISE。
+ * off/len 是文件内字节区间；len==0 或文件打不开返回 -1。 */
+int sk_prefetch_file_range(const char *path, uint64_t off, uint64_t len);
+
 /* 目录枚举。返回的条目名属于 SkDir，下次 sk_dir_next 前有效；
  * "." 与 ".." 已跳过。顺序由文件系统决定，需要可复现就自己排序
  * （mapset_load / skedaddle_places_build 都先收集再 qsort）。 */
@@ -149,6 +155,9 @@ uint64_t sk_now_ms(void);             /* 单调时钟，毫秒 */
 uint64_t sk_now_us(void);             /* 单调时钟，微秒（基准测试要亚毫秒精度） */
 void     sk_sleep_ms(unsigned ms);
 double   sk_peak_rss_mb(void);        /* 峰值驻留内存（MB） */
+/* 物理内存总量（MB）。取不到返回 0 —— 调用方必须把 0 当“未知”，
+ * 不得据此做“内存很小”的额度决策。 */
+double   sk_mem_total_mb(void);
 
 /* ---------------- 语音播报（离线 TTS） ----------------
  * 跨平台离线发声：Windows 走 PowerShell + System.Speech（SAPI），

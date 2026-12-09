@@ -124,13 +124,13 @@ int mapset_coverage(const MapSet *ms, double lat, double lon, double radius_m,
         if (st >= 0) probed = 1;
 
         if (st > 0) {
-            mapset_ensure_loaded((MapSet *)ms, i);
+            mapset_ensure_display_loaded((MapSet *)ms, i);
             cand = i;
             used_probe = 1;
             break;                  /* 更小的 bbox 已解释查询点，大省不必再开 */
         }
         if (st < 0) {
-            mapset_ensure_loaded((MapSet *)ms, i);
+            mapset_ensure_display_loaded((MapSet *)ms, i);
             if (cand < 0) cand = i;
         }
     }
@@ -141,7 +141,7 @@ int mapset_coverage(const MapSet *ms, double lat, double lon, double radius_m,
         if (prov_out && cap) snprintf(prov_out, cap, "%s", ms->srcs[hit].name);
         int have_index = 0;
         for (int i = 0; i < ms->n; i++)
-            if (ms->srcs[i].loaded && ms->srcs[i].has_tiles) { have_index = 1; break; }
+            if (ms->srcs[i].display_loaded && ms->srcs[i].has_tiles) { have_index = 1; break; }
         /* 探针已明确回答"附近每一格都没有边" ⇒ 这是可靠的 BBOX_ONLY，
          * 不能因为省尚未加载就说"无法判断"。 */
         return (probed || have_index) ? COV_BBOX_ONLY : COV_UNKNOWN;
@@ -152,7 +152,7 @@ int mapset_coverage(const MapSet *ms, double lat, double lon, double radius_m,
     /* 细判：那附近到底有没有路 */
     int have_index = 0;
     for (int i = 0; i < ms->n; i++)
-        if (ms->srcs[i].loaded && ms->srcs[i].has_tiles) { have_index = 1; break; }
+        if (ms->srcs[i].display_loaded && ms->srcs[i].has_tiles) { have_index = 1; break; }
     if (!have_index) return COV_UNKNOWN;
 
     CovHit h;

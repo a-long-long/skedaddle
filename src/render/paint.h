@@ -56,11 +56,15 @@ void paint_set_area_dot_px(int px);
 
 typedef struct {
     uint64_t visited;     /* 扫过的边数 */
-    uint64_t drawn;       /* 真正画的边数 */
+    uint64_t drawn;       /* 历史口径：候选边数（单像素折叠去重之前），勿当落笔数 */
+    uint64_t edges_rasterized; /* 实际调用 raster_thick_line 的边数 */
     int      max_class;   /* 本帧画到哪一级（LOD） */
     uint64_t areas_drawn; /* 面要素画出数 */
     uint64_t areas_dotted;/* 其中走了"小面画点"快速路径的数量 */
-    uint64_t lines_drawn; /* 线要素画出数 */
+    uint64_t lines_drawn; /* 线要素画出数（不含等高线） */
+    uint64_t lines_by_cls[3];  /* RC_PATH/RC_RAIL/RC_WATER 各画出数 */
+    uint64_t lines_vert;       /* 上述线要素累计顶点数 */
+    uint64_t contours_drawn;   /* 等高线画出数（独立计数，不再混入 lines_drawn） */
     uint64_t labels_drawn;     /* 地名标注数 */
     uint64_t poi_icons;        /* POI / 地名矢量图标标记数 */
     uint64_t road_labels_drawn;/* 路名标注数 */

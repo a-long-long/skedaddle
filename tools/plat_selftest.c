@@ -195,6 +195,10 @@ static void run_positive(const char *base)
         sk_unmap_file(m, len);
         sk_unmap_file(NULL, 0);            /* 不能崩 */
         check(sk_map_file(base, &len) == NULL, "映射目录必须失败");
+        check(sk_prefetch_file_range(p, 0, 256) == 0,
+              "prefetch_file_range 对有效区间成功/降级");
+        check(sk_prefetch_file_range(p, 0, 0) == -1,
+              "prefetch_file_range 空区间必须失败");
         need(sk_path_join(p, sizeof(p), base, "empty.bin") == 0, "空文件路径");
         write_file(p, NULL);
         check(sk_map_file(p, &len) == NULL, "空文件映射返回 NULL（size<=0）");
@@ -267,6 +271,7 @@ static void run_positive(const char *base)
           "strcasecmp 大小写不敏感");
     check(sk_strdup("x") != NULL, "strdup 基本");
     check(sk_peak_rss_mb() > 0, "peak_rss_mb 为正");
+    check(sk_mem_total_mb() > 0, "mem_total_mb 为正");
 
     {
         size_t n = 0;
@@ -321,6 +326,8 @@ static void run_negative(const char *base)
         size_t len = 999;
         check(sk_map_file(bogus, &len) == NULL, "负向：map_file 不存在文件失败");
     }
+    check(sk_prefetch_file_range(bogus, 0, 16) == -1,
+          "负向：prefetch_file_range 不存在文件失败");
     /* PATH 指向一个真实但空的目录：查找必须走完整个循环后失败 */
     {
         char dir[4096];

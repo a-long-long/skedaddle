@@ -28,8 +28,16 @@ int band_auto_count(void)
     return n;
 }
 
+static int s_interactive = 0;
+
+void band_set_interactive(int on)
+{
+    s_interactive = on ? 1 : 0;
+}
+
 int band_pick_count(void)
 {
+    if (s_interactive) return 1;       /* 交互帧：零线程开销 */
     int r = band_requested();
     if (r == 0) return 1;              /* 显式关闭 */
     if (r > 0) {

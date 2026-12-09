@@ -42,6 +42,7 @@
 
 #ifdef __APPLE__
 #  include <mach-o/dyld.h>           /* _NSGetExecutablePath：macOS 没有 /proc */
+#  include <sys/sysctl.h>            /* sk_mem_total_mb：HW_MEMSIZE */
 #endif
 
 /* POSIX 上 '\' 是合法文件名字符，只有 Windows 把它当分隔符。 */
@@ -346,6 +347,72 @@ void sk_unmap_file(void *addr, size_t len)
     (void)len;
 #else
     (void)munmap(addr, len);
+#endif
+}
+
+/* ---------------- 顺序预读（P4） ---------------- */
+
+int sk_prefetch_file_range(const char *path, uint64_t off, uint64_t len)
+{
+    if (!path || !*path || len == 0) return -1;
+#ifdef _WIN32
+    /* PrefetchVirtualMemory 是 Win8+ API；_WIN32_WINNT 仍保持 0x0501，
+     * 这里动态解析，老系统上自然降级为“只映射不预取”。 */
+    typedef struct { void *VirtualAddress; SIZE_T NumberOfBytes; } SkMemRange;
+    typedef BOOL (WINAPI *SkPrefetchFn)(HANDLE, ULONG_PTR, SkMemRange *, ULONG);
+    /* nm_toc_load 可能由后台解码线程并发调用：不做静态缓存，避免
+     * GetProcAddress 结果的一次性初始化出现数据竞争；这里每次解析很便宜。 */
+    SkPrefetchFn pf = (SkPrefetchFn)(void *)GetProcAddress(GetModuleHandleA("kernel32.dll"),
+                                                          "PrefetchVirtualMemory");
+
+    HANDLE f = CreateFileA(path, GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (f == INVALID_HANDLE_VALUE) return -1;
+    LARGE_INTEGER fsz;
+    if (!GetFileSizeEx(f, &fsz) || fsz.QuadPart <= 0 ||
+        off >= (uint64_t)fsz.QuadPart) { CloseHandle(f); return -1; }
+
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    uint64_t gran = si.dwAllocationGranularity ? si.dwAllocationGranularity : 65536u;
+    uint64_t base = off & ~(gran - 1u);
+    uint64_t delta = off - base;
+    uint64_t avail = (uint64_t)fsz.QuadPart - base;
+    uint64_t map_len = delta + len;
+    if (map_len > avail) map_len = avail;
+    if (map_len > (uint64_t)(size_t)-1) map_len = (uint64_t)(size_t)-1;
+
+    HANDLE m = CreateFileMappingA(f, NULL, PAGE_READONLY, 0, 0, NULL);
+    CloseHandle(f);
+    if (!m) return -1;
+    void *p = MapViewOfFile(m, FILE_MAP_READ,
+                            (DWORD)(base >> 32), (DWORD)(base & 0xFFFFFFFFu),
+                            (SIZE_T)map_len);
+    if (!p) { CloseHandle(m); return -1; }
+
+    if (pf) {
+        SkMemRange r;
+        r.VirtualAddress = (uint8_t *)p + delta;
+        r.NumberOfBytes = (SIZE_T)(map_len - delta);
+        (void)pf(GetCurrentProcess(), 1, &r, 0);
+    }
+    UnmapViewOfFile(p);
+    CloseHandle(m);
+    return 0;   /* 预取失败也不算错误：只是少一次提示 */
+#else
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+#  ifdef __APPLE__
+    struct radvisory ra;
+    ra.ra_offset = (off_t)off;
+    ra.ra_count  = (int)(len > 0x7FFFFFFFu ? 0x7FFFFFFFu : len);
+    (void)fcntl(fd, F_RDADVISE, &ra);
+#  elif defined(__linux__)
+    (void)posix_fadvise(fd, (off_t)off, (off_t)len, POSIX_FADV_WILLNEED);
+#  endif
+    close(fd);
+    return 0;
 #endif
 }
 
@@ -800,6 +867,31 @@ double sk_peak_rss_mb(void)
     if (getrusage(RUSAGE_SELF, &ru) != 0) return 0;
     return (double)ru.ru_maxrss / 1024.0;
 #endif
+}
+
+double sk_mem_total_mb(void)
+{
+    /* 物理内存不会变，读一次缓存。0 = 未知，调用方必须安全回退。 */
+    static double cached = -1.0;
+    if (cached >= 0.0) return cached;
+#ifdef _WIN32
+    MEMORYSTATUSEX ms;
+    memset(&ms, 0, sizeof(ms));
+    ms.dwLength = sizeof(ms);
+    cached = GlobalMemoryStatusEx(&ms) ? (double)ms.ullTotalPhys / (1024.0 * 1024.0) : 0.0;
+#elif defined(__APPLE__)
+    int64_t mem = 0;
+    size_t len = sizeof(mem);
+    int mib[2] = { CTL_HW, HW_MEMSIZE };
+    cached = (sysctl(mib, 2, &mem, &len, NULL, 0) == 0 && mem > 0)
+                 ? (double)mem / (1024.0 * 1024.0) : 0.0;
+#else
+    long pages = sysconf(_SC_PHYS_PAGES);
+    long psz = sysconf(_SC_PAGE_SIZE);
+    cached = (pages > 0 && psz > 0)
+                 ? (double)pages * (double)psz / (1024.0 * 1024.0) : 0.0;
+#endif
+    return cached;
 }
 
 /* ======================= 语音播报（离线 TTS） =======================

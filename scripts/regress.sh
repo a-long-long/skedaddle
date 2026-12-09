@@ -254,10 +254,14 @@ printf '\xff' | dd of="$REVT/bad/liaoning/rev.bin" bs=1 seek=100 conv=notrunc 2>
 
 LN_FROM=41.8057,123.4315
 LN_TO=38.9140,121.6147
-run rev_cached "ROUTE-OK" "$BUILD/skedaddle_route_cli" --graph="$REVT/ok"   --from=$LN_FROM --to=$LN_TO
-run rev_norev  "ROUTE-OK" "$BUILD/skedaddle_route_cli" --graph="$REVT/none" --from=$LN_FROM --to=$LN_TO
+# ★ revtest 是**只含辽宁**的临时图集；不关自动重建时，autobuild 会把
+#   revtest/ok 误判成空图集根，顺着仓库 sources/ 把 8 个省重抽进 /tmp，
+#   既耗时十几分钟又把 CHUNKS-FAIL 带进来（2026-12-09 全量回归实踩）。
+#   --no-autobuild 只关“缺省自愈”，不影响本用例要验的 rev.bin 回退路径。
+run rev_cached "ROUTE-OK" "$BUILD/skedaddle_route_cli" --no-autobuild --graph="$REVT/ok"   --from=$LN_FROM --to=$LN_TO
+run rev_norev  "ROUTE-OK" "$BUILD/skedaddle_route_cli" --no-autobuild --graph="$REVT/none" --from=$LN_FROM --to=$LN_TO
 run rev_bad_strict "建反向索引" env SKEDADDLE_REV_STRICT=1 "$BUILD/skedaddle_route_cli" \
-        --graph="$REVT/bad" --from=$LN_FROM --to=$LN_TO
+        --no-autobuild --graph="$REVT/bad" --from=$LN_FROM --to=$LN_TO
 
 # 有缓存 / 没缓存 必须给出**同一条**路线（里程逐位相同）
 km_a=$(sed -n 's/^总长 *\([0-9.]*\) km.*/\1/p' "$SHOTS/rev_cached.log" | head -1)
@@ -512,13 +516,13 @@ run tile_guard_needed "TILE-SELFTEST-DIFF-OK" "$BUILD/skedaddle_tile_selftest" -
 run skedaddle_tile_xcheck "不一致的坐标 : 0" "$BUILD/skedaddle_tile_xcheck"
 run coverage    "覆盖=有路网"  "$BUILD/skedaddle_coverage_cli"
 
-# 无图区提示的"反查 + 一键下载"整链（2026-10-27）：
-# 把"这里没有地图数据"改成"这是哪儿（国家/省/市/区）+ 该下哪一块 + 预选到那一项"，
-# 其中两处会**静默失效**：反查结果没传到弹窗、selectByLeaf 找不到叶子。
-# 两者都不报错、界面照样打开，只是按钮点下去停在树根 ⇒ 必须做成退出码。
+# 无图区提示的"反查 + 下载建议"整链（2026-10-27，2026-12-09 修订）：
+# 把"这里没有地图数据"改成"这是哪儿（国家/省/市/区）+ 该下哪一块"。
+# 下载对话框 2026-12-06 已迁到生产工作台，主窗口不再做 selectByLeaf 预选，
+# 旧判据 nomap_select 因此永远等不到；改为钉住反查结果本身（nomap_reverse）。
 # 用 (30,110)（重庆方向、未下载）当样本：它不在 8 省任何 bbox 内，必然走反查分支。
 if [ -x "$BUILD/skedaddle" ] || [ -x "$BUILD/skedaddle.exe" ]; then
-    run nomap_prompt "nomap_select" qt_run \
+    run nomap_prompt "nomap_reverse" qt_run \
         "$(exefile2 "$BUILD/skedaddle")" --graph="$GRAPH" \
         --lat=30.0 --lon=110.0 --zoom=10 --w=1280 --h=800 \
         --shot=/tmp/skedaddle_regress/nomap.png --shot-nomap

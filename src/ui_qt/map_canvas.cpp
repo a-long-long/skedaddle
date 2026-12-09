@@ -13,6 +13,7 @@
 #include "skyplot_draw.h"  /* sk_draw_skyplot：天顶图纯绘制（不依赖 widget） */
 #include "utils/datum.h"   /* 坐标系（大地基准）：经纬网/读数按所选基准呈现 */
 #include "utils/units.h"   /* 单位制：比例尺/路线读数的距离文本（公制逐字节不变） */
+#include "utils/plat.h"    /* sk_now_ms：滚轮无 release，交互态到期自动恢复 */
 
 /* Qt 前端的地图画布实现。设计要点见 map_canvas.h 顶部注释。
  *
@@ -64,17 +65,11 @@ void MapCanvas::renderNow()
     m_a->view.w = w;
     m_a->view.h = h;
     memset(&m_st, 0, sizeof(m_st));
-    /* 0x00RRGGBB，alpha 位给 0（无 alpha 通道） */
+    /* alpha mask 直接给 0xFF000000：光栅器每次写像素都会带上不透明 alpha，
+     * 不再需要事后逐像素 OR。1280×800 一帧省 102 万次读改写。 */
     if (app_render_to_buf(m_a, m_px, w, h, (size_t)w,
-                          0x00FF0000u, 0x0000FF00u, 0x000000FFu, 0x00000000u,
+                          0x00FF0000u, 0x0000FF00u, 0x000000FFu, 0xFF000000u,
                           &m_st) == 0) {
-        /* ★ Wayland 专修：光栅器只写 R/G/B、从不写 alpha 字节 ⇒ 缓冲恒为
-         * 0x00RRGGBB。Deepin Wayland 平台把 backing store 按 ARGB8888 上传，
-         * alpha=0 即全透明 ⇒ 合成器把桌面乱色透进窗口（实测：同一份二进制
-         * xcb/XWayland 渲染完美、wayland 一片花）。渲染后把 alpha 统一置
-         * 0xFF（显式不透明），对 xcb / 离屏 BMP 无副作用。 */
-        for (size_t i = 0; i < (size_t)w * (size_t)h; ++i)
-            m_px[i] |= 0xFF000000u;
         m_valid = true;
         m_frame_ms = m_st.ms_bg + m_st.ms_areas + m_st.ms_roads +
                      m_st.ms_lines + m_st.ms_labels;
@@ -86,6 +81,12 @@ void MapCanvas::tick()
 {
     app_nav_poll(m_a);                       /* 收割后台算路结果 */
     if (m_a->sim_on) app_nav_sim_tick(m_a);  /* 推进模拟车头（真实 dt） */
+    /* 滚轮没有 release：到达静默期后恢复全质帧一次。 */
+    if (m_a->interact_until_ms && sk_now_ms() >= m_a->interact_until_ms) {
+        m_a->interact_until_ms = 0;
+        m_a->interacting = 0;
+        m_a->need_redraw = 1;
+    }
     if (m_a->need_redraw || m_a->sim_on || m_a->nav_busy) {
         renderNow();
         m_a->need_redraw = 0;
@@ -716,6 +717,8 @@ void MapCanvas::mousePressEvent(QMouseEvent *e)
     }
     m_lastx = m_downx = (int)ep.x();
     m_lasty = m_downy = (int)ep.y();
+    m_a->interacting = 1;
+    m_a->interact_until_ms = 0;
     if (e->modifiers() & Qt::ControlModifier) m_rotating = true;
     else                                      m_panning = true;
     m_pan_dx = 0;
@@ -775,6 +778,9 @@ void MapCanvas::mouseReleaseEvent(QMouseEvent *e)
     bool was_panning  = m_panning;
     m_panning = m_rotating = false;
     m_pan_dx = 0;
+    m_a->interacting = 0;
+    m_a->interact_until_ms = 0;
+    m_a->need_redraw = 1;   /* 松手恢复全质：标注/线/等高线重新出现 */
     update();   /* 重绘：清掉拖动提示条，避免松手后残留陈旧帧 */
     if (was_rotating) return;
     if (!was_panning) return;
@@ -809,6 +815,8 @@ void MapCanvas::wheelEvent(QWheelEvent *e)
     mv_zoom_at(&m_a->view, e->angleDelta().y() > 0 ? 0.5 : -0.5,
                (int)p.x(), (int)p.y());
     mv_clamp_zoom(&m_a->view, kZoomMin, kZoomMax);
+    m_a->interacting = 1;
+    m_a->interact_until_ms = sk_now_ms() + 200;  /* 连续滚轮会不断顺延 */
     m_a->need_redraw = 1;
 }
 

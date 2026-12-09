@@ -303,6 +303,20 @@ static int road_name_cls_max(double zoom)
     return 4;
 }
 
+/* 道路线段 LOD：与用户 max_class 取交集。串行与分带必须共用这一份，
+ * 否则改一处漏一处会出现同帧两套门槛。
+ * z9/z10 视口覆盖整市，class1 全量(264k)是 class0(110k)的 2.4 倍，
+ * 低 zoom 候选边峰值就出在这里 —— 收到 z10 起才放开 class1。 */
+static int road_eff_max(int max_class, double zoom)
+{
+    int eff = max_class;
+    if (zoom < 10.0)       { if (eff > 0) eff = 0; }
+    else if (zoom < 11.5)  { if (eff > 1) eff = 1; }
+    else if (zoom < 12.5)  { if (eff > 2) eff = 2; }
+    else if (zoom < 14.0)  { if (eff > 3) eff = 3; }
+    return eff;
+}
+
 /* 并行路阶段的路名锚点缓冲。
  *
  * ★ 为什么不能直接调 road_labels_add：路名按"先到先得"占避让格，顺序一变
@@ -421,6 +435,7 @@ static void road_emit(Raster *rs, const MvProj *P,
     } else {
         g_last_px = -1;
     }
+    dst->edges_rasterized++;
     raster_thick_line(rs, x0, y0, x1, y1, width, ccls[cls > 4 ? 4 : cls]);
 
     if (cls <= road_name_cls_max(zoom) && zoom >= 12.0 &&
@@ -485,13 +500,8 @@ static void paint_roads_tiled(Raster *rs, const MapView *v,
     /* 按 zoom 自动降 LOD，与用户手动的 max_class 取交集。
        z12 视口覆盖全省：245096 条边全画换来 123 ms，而三级小路在屏幕上
        密得看不清、又细成 1 像素，纯属视觉噪音 + 白画。地图常识就是
-       "越远越只看主干"。手动调高不会突破这里的上限——按 0-4 键时看到
-       的提示要与这个表一致。 */
-    int eff_max = max_class;
-    if (zoom < 9.0)        { if (eff_max > 0) eff_max = 0; }
-    else if (zoom < 11.5)  { if (eff_max > 1) eff_max = 1; }
-    else if (zoom < 12.5)  { if (eff_max > 2) eff_max = 2; }
-    else if (zoom < 14.0)  { if (eff_max > 3) eff_max = 3; }
+       "越远越只看主干"。门槛集中在 road_eff_max()，串行/分带共用。 */
+    int eff_max = road_eff_max(max_class, zoom);
 
 
     /* ---- edgelist v2：条目自带坐标/等级/标志 ----
@@ -573,6 +583,7 @@ static void paint_roads_tiled(Raster *rs, const MapView *v,
                 const Style *s = &kStyle[cls > 4 ? 4 : cls];
                 int width = (zoom < 12.5) ? 1
                             : zoom_scaled_width(s->width, detail_pct);
+                st->edges_rasterized++;
                 raster_thick_line(rs, x0, y0, x1, y1, width,
                                   ccls[cls > 4 ? 4 : cls]);
                 st->drawn++;
@@ -680,11 +691,7 @@ static int paint_roads_banded(Raster *rs, const MapView *v,
     /* 旋转视图下"屏幕 y 与纬度单调"不成立，按纬度分桶会漏要素。 */
     if (P.rot != 0.0) return -1;
 
-    int eff_max = max_class;
-    if (zoom < 9.0)        { if (eff_max > 0) eff_max = 0; }
-    else if (zoom < 11.5)  { if (eff_max > 1) eff_max = 1; }
-    else if (zoom < 12.5)  { if (eff_max > 2) eff_max = 2; }
-    else if (zoom < 14.0)  { if (eff_max > 3) eff_max = 3; }
+    int eff_max = road_eff_max(max_class, zoom);
 
     BandView bv;
     band_init(&bv, rs, nband);
@@ -790,8 +797,9 @@ static int paint_roads_banded(Raster *rs, const MapView *v,
     for (int t = 0; t < bv.n; t++) free(job.sinks[t].a);
 
     for (int t = 0; t < bv.n; t++) {
-        st->drawn         += job.st[t].drawn;
-        st->dedup_skipped += job.st[t].dedup_skipped;
+        st->drawn            += job.st[t].drawn;
+        st->edges_rasterized += job.st[t].edges_rasterized;
+        st->dedup_skipped    += job.st[t].dedup_skipped;
     }
     return 0;
 }
@@ -900,6 +908,7 @@ void paint_roads(Raster *rs, const MapView *v,
                直接退化为 1 像素，帧时间降一个数量级 */
             int width = (v->zoom < 12.5) ? 1
                         : zoom_scaled_width(s->width, detail_pct);
+            st->edges_rasterized++;
             raster_thick_line(rs, x0, y0, x1, y1, width,
                               raster_rgb(rs, s->r, s->g, s->b));
             st->drawn++;
@@ -1441,7 +1450,8 @@ typedef struct {
 /* 画一条线（折线）。与面同样的约定：筛选全在函数内做，两条路径共用。 */
 static void line_emit(Raster *rs, const LineCtx *c, uint64_t i,
                       const int32_t *lb, double zoom, int detail_pct,
-                      int count, PaintStats *st)
+                      int count, PaintStats *st,
+                      RoadSink *sink, uint32_t seq)
 {
     static __thread PaintStats s_dummy;
     PaintStats *dst = count ? st : &s_dummy;
@@ -1501,15 +1511,21 @@ static void line_emit(Raster *rs, const LineCtx *c, uint64_t i,
                               width, col);
     }
     dst->lines_drawn++;
+    if (cls >= RC_PATH && cls <= RC_WATER) {
+        dst->lines_by_cls[cls - RC_PATH]++;
+        dst->lines_vert += n;
+    }
 
     /* 线名收集（2026-11-27「信息全显示」）：LF_NAME_ID 此前从不消费。
-     * 与线 LOD 同门槛：水系/铁路 z12 起、步行道 z14 起；锚点交给
-     * road_labels_add_ctx，由 paint_road_labels 统一去重避让绘制。 */
+     * 与道路名同理：分带并行时不能直接写共享 ctx（先到先得会随线程调度
+     * 换赢家），先按线序号攒进本带 sink，band_run 后统一按 seq 归并。 */
     if (c->namep) {
         uint32_t nid = sk_get_u32(lr + LF_NAME_ID);
         int gate = (cls == RC_PATH) ? (zoom >= 14.0) : (zoom >= 12.0);
-        if (nid && gate && n > 0)
-            road_labels_add_ctx(c->ctx, c->namep, nid, px[n / 2], py[n / 2]);
+        if (nid && gate && n > 0) {
+            if (sink) sink_push(sink, c->namep, nid, px[n / 2], py[n / 2], seq);
+            else      road_labels_add_ctx(c->ctx, c->namep, nid, px[n / 2], py[n / 2]);
+        }
     }
     return;
 }
@@ -1521,6 +1537,7 @@ typedef struct {
     double         zoom;
     int            detail_pct;
     PaintStats     st[SK_BAND_MAX];
+    RoadSink       sinks[SK_BAND_MAX];
 } LinesJob;
 
 static void lines_task(void *arg, int tid)
@@ -1536,7 +1553,8 @@ static void lines_task(void *arg, int tid)
         uint32_t i = v & 0x7fffffffu;
         int is_main = (v & 0x80000000u) != 0;
         line_emit(rs, j->ctx, i, j->lball + (size_t)i * 4,
-                  j->zoom, j->detail_pct, is_main, st);
+                  j->zoom, j->detail_pct, is_main, st,
+                  &j->sinks[tid], (uint32_t)i);
     }
 }
 
@@ -1585,8 +1603,35 @@ static int paint_lines_banded(Raster *rs, const LineCtx *ctx, int32_t *lball,
     job.detail_pct = zp.detail_pct;
     band_run(&bv, lines_task, &job);
 
-    for (int t = 0; t < bv.n; t++)
+    /* 线名锚点：按线序号归并 ⇒ 与串行逐项同序，避免先到先得换赢家。 */
+    int total = 0;
+    for (int t = 0; t < bv.n; t++) total += job.sinks[t].n;
+    if (total > 0) {
+        SeqLabel *all = (SeqLabel *)malloc((size_t)total * sizeof(SeqLabel));
+        if (all) {
+            int pos = 0;
+            for (int t = 0; t < bv.n; t++) {
+                int n = job.sinks[t].n;
+                if (n > 0) {
+                    memcpy(all + pos, job.sinks[t].a, (size_t)n * sizeof(SeqLabel));
+                    pos += n;
+                }
+            }
+            qsort(all, (size_t)total, sizeof(SeqLabel), seqlabel_cmp);
+            for (int i = 0; i < total; i++)
+                road_labels_add_ctx(ctx->ctx, all[i].np, all[i].name_id,
+                                    all[i].x, all[i].y);
+            free(all);
+        }
+    }
+    for (int t = 0; t < bv.n; t++) free(job.sinks[t].a);
+
+    for (int t = 0; t < bv.n; t++) {
         st->lines_drawn += job.st[t].lines_drawn;
+        for (int k = 0; k < 3; k++)
+            st->lines_by_cls[k] += job.st[t].lines_by_cls[k];
+        st->lines_vert += job.st[t].lines_vert;
+    }
     return 0;
 }
 
@@ -1669,7 +1714,7 @@ int paint_lines(Raster *rs, const MapView *v,
     /* 同上：不清零，多省循环时跨省累加。 */
     for (uint64_t i = 0; i < nl; i++)
         line_emit(rs, &lc, i, bb ? bb + (size_t)i * 4 : NULL,
-                  zoom, detail_pct, 1, st);
+                  zoom, detail_pct, 1, st, NULL, (uint32_t)i);
     return 0;
 }
 
@@ -1817,7 +1862,7 @@ int paint_contours(Raster *rs, const MapView *v,
             font_draw(font, rs, lx,     ly,     eb, 0, 0, 0, 0);
             if (nplaced < MAX_PLACED) { placed_x[nplaced] = lx; placed_y[nplaced] = ly; nplaced++; }
         }
-        st->lines_drawn++;
+        st->contours_drawn++;
     }
     return 0;
 }

@@ -22,6 +22,7 @@ static int  disp_open(MapSrc *s);
 static void src_free_disp(MapSrc *s);
 static int  src_load_disp_tiles(MapSrc *s, const int32_t eb[4]);
 static uint32_t tile_cnt_of(const NMBinFile *t, int tx, int ty);
+static int  src_open_files(MapSrc *s);
 
 /* 释放一个按需解压的 NmFile（malloc 或 mmap 二态） */
 static void nmfile_release(NmFile *nf)
@@ -86,6 +87,7 @@ static void src_close(MapSrc *s)
     free(s->area_bbox);
     free(s->line_bbox);
     free(s->contour_bbox);
+    free(s->disp_idx_text); s->disp_idx_text = NULL; s->disp_idx_len = 0;
     /* 2a-2：.nm 模式——routing/contour 内存块所有权已转移给 NMBinFile，
      * nmbin_close 会 free。这里只需 nm_close 释放 mmap 句柄 + disp_toc 数组。 */
     if (s->nm) { nm_close(s->nm); free(s->nm); s->nm = NULL; }
@@ -98,6 +100,22 @@ static void src_close(MapSrc *s)
 /* 显示层分 tile：运行时按视口只加载相交 tile，拼接进 areas/lines/polyrefs */
 /* ------------------------------------------------------------------ */
 
+/* .nm 的 disp.idx 解压一次常驻：src_load_disp_tiles 每帧都要按视口算 tile
+ * 集合签名，原来每帧都 fopen+zstd 解压同一段文本，低配机器拖动时纯浪费。 */
+static char *disp_idx_text(MapSrc *s)
+{
+    if (s->disp_idx_text) return s->disp_idx_text;
+    if (!s->nm) return NULL;
+    uint8_t *buf = NULL; uint32_t sz = 0;
+    if (nm_disp_decompress(s->nm, "disp.idx", &buf, &sz) != 0) return NULL;
+    char *txt = (char *)realloc(buf, (size_t)sz + 1);
+    if (!txt) { free(buf); return NULL; }
+    txt[sz] = '\0';
+    s->disp_idx_text = txt;
+    s->disp_idx_len = sz;
+    return txt;
+}
+
 /* 解析 disp.idx 的网格参数。成功（该省有 disp.idx 且格式合法）返回 0，
  * 并把 tile_e7/lat0/lon0/ncols/nrows 存进 s、置 has_disp_tiles=1；
  * 失败（无 disp.idx 或解析错误）返回 -1，调用方回退到整省 nmbin。
@@ -105,27 +123,12 @@ static void src_close(MapSrc *s)
  * .nm 模式（s->nm != NULL）：disp.idx 从 disp 段解压，不走文件路径。 */
 static int disp_open(MapSrc *s)
 {
-    /* 2b：.nm 模式——从 disp 段解压 disp.idx 文本 */
+    /* 2b：.nm 模式——disp.idx 解压后常驻，后续每帧复用 */
     char *idx_text = NULL; size_t idx_sz = 0;
     if (s->nm) {
-        uint8_t *buf = NULL; uint32_t sz = 0;
-        if (nm_disp_decompress(s->nm, "disp.idx", &buf, &sz) != 0) return -1;
-        idx_text = (char *)buf;
-        idx_sz = sz;
-        /* 加 \0 终止（fgets 风格按行解析） */
-        if (idx_sz > 0 && idx_text[idx_sz - 1] != '\n') {
-            /* 重分配 + \0 */
-            char *nb = realloc(idx_text, idx_sz + 1);
-            if (!nb) { free(idx_text); return -1; }
-            idx_text = nb;
-            idx_text[idx_sz] = '\0';
-        } else if (idx_sz > 0) {
-            /* 已有 \n，追加 \0 */
-            char *nb = realloc(idx_text, idx_sz + 1);
-            if (!nb) { free(idx_text); return -1; }
-            idx_text = nb;
-            idx_text[idx_sz] = '\0';
-        }
+        idx_text = disp_idx_text(s);
+        if (!idx_text) return -1;
+        idx_sz = s->disp_idx_len;
     }
 
     int got = 0;
@@ -153,7 +156,7 @@ static int disp_open(MapSrc *s)
             if (strncmp(line, "ntiles", 6) == 0) { got = 1; break; }
             p += linelen + 1;
         }
-        free(idx_text);
+        /* 不 free：disp_idx_text 已常驻在 s 上，供 src_load_disp_tiles 复用 */
     } else {
         /* 目录模式：读 <dir>/disp.idx 文件 */
         char p[4096];
@@ -184,7 +187,7 @@ static int disp_open(MapSrc *s)
 /* 释放拼接缓冲（手 malloc 的 dareas/dlines/dpoly，nmbin_close 不会 free）。
  * 对无 tile 的省是空操作（dareas==NULL 且 has_disp_tiles==0），不动 has_features。
  * 整省三件套的 nmbin 读取路径已断根，无需再顾虑"误清 nmbin 管理的整省显示层"。 */
-static void src_free_disp(MapSrc *s)
+static void src_clear_disp(MapSrc *s)
 {
     free(s->dareas); s->dareas = NULL; s->dea = 0;
     free(s->dlines); s->dlines = NULL; s->del = 0;
@@ -196,6 +199,122 @@ static void src_free_disp(MapSrc *s)
         s->has_features = 0;
         s->disp_sig = 0;
     }
+}
+
+/* P3 tile 缓存默认上限：北京整省显示层约 20MB，32MB 足够装下并给
+ * 相邻省留余量。低内存机器可用 SKEDADDLE_DTILE_CACHE_MB 调小。 */
+#define SK_DTILE_CACHE_DEFAULT (32u * 1024u * 1024u)
+#define SK_DTILE_MAX_ENTRIES   4096
+
+static size_t dtile_cache_cap_bytes(void)
+{
+    static size_t cap = 0;
+    if (cap) return cap;
+    cap = SK_DTILE_CACHE_DEFAULT;
+    const char *e = getenv("SKEDADDLE_DTILE_CACHE_MB");
+    if (e && *e) {
+        long mb = strtol(e, NULL, 10);
+        if (mb > 0) cap = (size_t)mb * 1024u * 1024u;
+        else if (mb == 0) cap = 0;
+    }
+    return cap;
+}
+
+static void dtile_free(MapDispTile *t)
+{
+    if (!t) return;
+    free(t->areas); t->areas = NULL;
+    free(t->lines); t->lines = NULL;
+    free(t->poly);  t->poly  = NULL;
+    t->na = t->nl = t->np = 0;
+    t->bytes = 0;
+}
+
+static void src_free_disp_cache(MapSrc *s)
+{
+    if (!s) return;
+    for (int i = 0; i < s->n_dtiles; i++) dtile_free(&s->dtiles[i]);
+    free(s->dtiles); s->dtiles = NULL;
+    s->n_dtiles = s->cap_dtiles = 0;
+    s->dtiles_bytes = 0;
+    s->dtiles_cap = 0;
+}
+
+/* 释放拼接缓冲 + tile 缓存（卸载/关闭路径）。重建拼接缓冲时只能调
+ * src_clear_disp()，否则每次视口变化都把刚缓存的 tile 丢掉，P3 白做。 */
+static void src_free_disp(MapSrc *s)
+{
+    src_clear_disp(s);
+    src_free_disp_cache(s);
+}
+
+static MapDispTile *dtile_find(MapSrc *s, int c, int r)
+{
+    for (int i = 0; i < s->n_dtiles; i++) {
+        if (s->dtiles[i].c == c && s->dtiles[i].r == r) {
+            s->dtiles[i].used = ++s->dtile_clock;
+            return &s->dtiles[i];
+        }
+    }
+    return NULL;
+}
+
+/* 把刚解压的 tile 记录区复制进缓存。返回 NULL = 不缓存（超上限/OOM），
+ * 调用方仍可用临时 NMBinFile 完成本次拼接。 */
+static MapDispTile *dtile_store(MapSrc *s, int c, int r,
+                                const NMBinFile *A, const NMBinFile *L,
+                                const NMBinFile *P)
+{
+    size_t ba = (size_t)A->hdr.rec_count * SK_AREA_BYTES;
+    size_t bl = (size_t)L->hdr.rec_count * SK_LINE_BYTES;
+    size_t bp = (size_t)P->hdr.rec_count * 4;
+    size_t bytes = ba + bl + bp;
+    if (!s->dtiles_cap) s->dtiles_cap = dtile_cache_cap_bytes();
+    if (s->dtiles_cap == 0 || bytes > s->dtiles_cap) return NULL;
+
+    /* 先保证 entry 数组有位置，再按 LRU 腾字节。 */
+    if (s->n_dtiles == s->cap_dtiles) {
+        int ncap = s->cap_dtiles ? s->cap_dtiles * 2 : 64;
+        MapDispTile *t = realloc(s->dtiles, (size_t)ncap * sizeof(*t));
+        if (!t) return NULL;
+        s->dtiles = t;
+        s->cap_dtiles = ncap;
+    }
+    while (s->n_dtiles > 0 &&
+           (s->dtiles_bytes + bytes > s->dtiles_cap ||
+            s->n_dtiles >= SK_DTILE_MAX_ENTRIES)) {
+        int victim = 0;
+        for (int i = 1; i < s->n_dtiles; i++)
+            if (s->dtiles[i].used < s->dtiles[victim].used) victim = i;
+        s->dtiles_bytes -= s->dtiles[victim].bytes;
+        dtile_free(&s->dtiles[victim]);
+        s->dtiles[victim] = s->dtiles[--s->n_dtiles];
+    }
+
+    MapDispTile *t = &s->dtiles[s->n_dtiles];
+    memset(t, 0, sizeof(*t));
+    t->c = c; t->r = r; t->na = A->hdr.rec_count; t->nl = L->hdr.rec_count;
+    t->np = P->hdr.rec_count;
+    if (ba) {
+        t->areas = malloc(ba);
+        if (!t->areas) { dtile_free(t); return NULL; }
+        memcpy(t->areas, A->data, ba);
+    }
+    if (bl) {
+        t->lines = malloc(bl);
+        if (!t->lines) { dtile_free(t); return NULL; }
+        memcpy(t->lines, L->data, bl);
+    }
+    if (bp) {
+        t->poly = malloc(bp);
+        if (!t->poly) { dtile_free(t); return NULL; }
+        memcpy(t->poly, P->data, bp);
+    }
+    t->bytes = bytes;
+    t->used = ++s->dtile_clock;
+    s->dtiles_bytes += bytes;
+    s->n_dtiles++;
+    return t;
 }
 
 /* 按视口 eb（含边距的 [lat0,lon0,lat1,lon1]）加载相交的显示层 tile，
@@ -218,26 +337,19 @@ static int src_load_disp_tiles(MapSrc *s, const int32_t eb[4])
     if (!need) return -1;
     uint64_t sig = 0;
 
-    /* 2b：.nm 模式——disp.idx 从 disp 段解压；目录模式——读文件 */
+    /* 2b：.nm 模式——disp.idx 已由 disp_open 解压并常驻，直接复用；
+     * 目录模式——仍逐帧读文件（无 zstd，开销可忽略）。 */
     char *idx_text = NULL; size_t idx_sz = 0;
     FILE *f = NULL;
     if (s->nm) {
-        uint8_t *buf = NULL; uint32_t sz = 0;
-        if (nm_disp_decompress(s->nm, "disp.idx", &buf, &sz) != 0) {
-            free(need); src_free_disp(s); return -1;
-        }
-        idx_text = (char *)buf;
-        idx_sz = sz;
-        /* 追加 \0 */
-        char *nb = realloc(idx_text, idx_sz + 1);
-        if (!nb) { free(idx_text); free(need); src_free_disp(s); return -1; }
-        idx_text = nb;
-        idx_text[idx_sz] = '\0';
+        idx_text = disp_idx_text(s);
+        if (!idx_text) { free(need); src_clear_disp(s); return -1; }
+        idx_sz = s->disp_idx_len;
     } else {
         char idxp[4096];
         snprintf(idxp, sizeof(idxp), "%s/disp.idx", s->dir);
         f = fopen(idxp, "rb");
-        if (!f) { free(need); src_free_disp(s); return -1; }
+        if (!f) { free(need); src_clear_disp(s); return -1; }
     }
     char line[256];
     int in_list = 0;
@@ -268,7 +380,7 @@ static int src_load_disp_tiles(MapSrc *s, const int32_t eb[4])
             if (nneed >= cap) {
                 cap *= 2;
                 int32_t *t = realloc(need, (size_t)cap * 2 * sizeof(int32_t));
-                if (!t) { free(idx_text); free(need); src_free_disp(s); return -1; }
+                if (!t) { if (!s->nm) free(idx_text); free(need); src_clear_disp(s); return -1; }
                 need = t;
             }
             need[2 * nneed] = (int32_t)c; need[2 * nneed + 1] = (int32_t)r; nneed++;
@@ -291,7 +403,7 @@ static int src_load_disp_tiles(MapSrc *s, const int32_t eb[4])
             if (nneed >= cap) {
                 cap *= 2;
                 int32_t *t = realloc(need, (size_t)cap * 2 * sizeof(int32_t));
-                if (!t) { fclose(f); free(need); src_free_disp(s); return -1; }
+                if (!t) { fclose(f); free(need); src_clear_disp(s); return -1; }
                 need = t;
             }
             need[2 * nneed] = (int32_t)c; need[2 * nneed + 1] = (int32_t)r; nneed++;
@@ -299,12 +411,12 @@ static int src_load_disp_tiles(MapSrc *s, const int32_t eb[4])
                    ((uint64_t)(unsigned)(r * 0x85EBCA77u));
         }
     }
-    if (s->nm) free(idx_text); else fclose(f);
+    if (!s->nm) fclose(f);   /* .nm 的 idx_text 是常驻缓存，不能 free */
     sig = (sig << 32) | (uint64_t)(unsigned)nneed;
 
     if (nneed == 0) {
         /* 视口在省内但该处无要素：清空缓冲，保持 has_features=0 自然跳过 */
-        if (s->disp_sig != (int64_t)sig) { src_free_disp(s); s->disp_sig = (int64_t)sig; }
+        if (s->disp_sig != (int64_t)sig) { src_clear_disp(s); s->disp_sig = (int64_t)sig; }
         free(need);
         return 0;
     }
@@ -333,22 +445,44 @@ static int src_load_disp_tiles(MapSrc *s, const int32_t eb[4])
             snprintf(pl, sizeof(pl), "%s/%s", s->dir, tl);
             snprintf(pp, sizeof(pp), "%s/%s", s->dir, tp);
         }
+        /* P3：先查 tile 缓存。命中直接 memcpy 记录区；未命中才解压，
+         * 解压后尝试缓存（小 tile 全部可装下，32MB 上限按 LRU 淘汰）。 */
         NMBinFile A, L, P;
         memset(&A, 0, sizeof(A)); memset(&L, 0, sizeof(L)); memset(&P, 0, sizeof(P));
-        int rc_open;
-        if (s->nm) {
-            /* 2b：.nm 模式——从 disp 段按需解压 tile 文件 */
-            rc_open = nm_disp_load_nmbin(s->nm, ta, &A) != 0 ||
-                      nm_disp_load_nmbin(s->nm, tl, &L) != 0 ||
-                      nm_disp_load_nmbin(s->nm, tp, &P);
+        const uint8_t *sa = NULL, *sl = NULL, *sp = NULL;
+        uint64_t ka = 0, kl = 0, kp = 0;
+        int tmp_loaded = 0;
+        MapDispTile *ct = dtile_find(s, c, r);
+        if (ct) {
+            sa = ct->areas; sl = ct->lines; sp = ct->poly;
+            ka = ct->na; kl = ct->nl; kp = ct->np;
         } else {
-            rc_open = nmbin_open(pa, &A) != 0 || nmbin_open(pl, &L) != 0 || nmbin_open(pp, &P);
+            int rc_open;
+            if (s->nm) {
+                /* 2b：.nm 模式——从 disp 段按需解压 tile 文件 */
+                rc_open = nm_disp_load_nmbin(s->nm, ta, &A) != 0 ||
+                          nm_disp_load_nmbin(s->nm, tl, &L) != 0 ||
+                          nm_disp_load_nmbin(s->nm, tp, &P);
+            } else {
+                rc_open = nmbin_open(pa, &A) != 0 || nmbin_open(pl, &L) != 0 ||
+                          nmbin_open(pp, &P);
+            }
+            if (rc_open) {
+                nmbin_close(&A); nmbin_close(&L); nmbin_close(&P);
+                fail++; continue;
+            }
+            tmp_loaded = 1;
+            ka = A.hdr.rec_count; kl = L.hdr.rec_count; kp = P.hdr.rec_count;
+            ct = dtile_store(s, c, r, &A, &L, &P);
+            if (ct) {
+                sa = ct->areas; sl = ct->lines; sp = ct->poly;
+                ka = ct->na; kl = ct->nl; kp = ct->np;
+                nmbin_close(&A); nmbin_close(&L); nmbin_close(&P);
+                tmp_loaded = 0;
+            } else {
+                sa = A.data; sl = L.data; sp = P.data;
+            }
         }
-        if (rc_open) {
-            nmbin_close(&A); nmbin_close(&L); nmbin_close(&P);
-            fail++; continue;
-        }
-        uint64_t ka = A.hdr.rec_count, kl = L.hdr.rec_count, kp = P.hdr.rec_count;
 
         /* polyrefs：追加到 dp（本 tile 落在偏移 np 处，areas/lines 据此重基 ref_off） */
         if (kp) {
@@ -356,10 +490,10 @@ static int src_load_disp_tiles(MapSrc *s, const int32_t eb[4])
             if (need_p > cap_p) {
                 cap_p = need_p * 2 + 4096;
                 uint8_t *t = realloc(dp, cap_p);
-                if (!t) { nmbin_close(&A); nmbin_close(&L); nmbin_close(&P); goto oom; }
+                if (!t) { if (tmp_loaded) { nmbin_close(&A); nmbin_close(&L); nmbin_close(&P); } goto oom; }
                 dp = t;
             }
-            memcpy(dp + (size_t)np * 4, P.data, (size_t)kp * 4);
+            memcpy(dp + (size_t)np * 4, sp, (size_t)kp * 4);
         }
         /* areas：复制并把 ref_off 重基到整段 dp（np = 本 tile polyrefs 起点） */
         if (ka) {
@@ -367,12 +501,12 @@ static int src_load_disp_tiles(MapSrc *s, const int32_t eb[4])
             if (need_a > cap_a) {
                 cap_a = need_a * 2 + 4096;
                 uint8_t *t = realloc(da, cap_a);
-                if (!t) { nmbin_close(&A); nmbin_close(&L); nmbin_close(&P); goto oom; }
+                if (!t) { if (tmp_loaded) { nmbin_close(&A); nmbin_close(&L); nmbin_close(&P); } goto oom; }
                 da = t;
             }
             uint8_t *out = da + (size_t)na * SK_AREA_BYTES;
             for (uint64_t j = 0; j < ka; j++) {
-                const uint8_t *rec = A.data + j * SK_AREA_BYTES;
+                const uint8_t *rec = sa + j * SK_AREA_BYTES;
                 memcpy(out, rec, SK_AREA_BYTES);
                 uint32_t ro = sk_get_u32(rec + AF_REF_OFF);
                 sk_put_u32(out + AF_REF_OFF, (uint32_t)((uint64_t)np + ro));
@@ -385,19 +519,19 @@ static int src_load_disp_tiles(MapSrc *s, const int32_t eb[4])
             if (need_l > cap_l) {
                 cap_l = need_l * 2 + 4096;
                 uint8_t *t = realloc(dl, cap_l);
-                if (!t) { nmbin_close(&A); nmbin_close(&L); nmbin_close(&P); goto oom; }
+                if (!t) { if (tmp_loaded) { nmbin_close(&A); nmbin_close(&L); nmbin_close(&P); } goto oom; }
                 dl = t;
             }
             uint8_t *out = dl + (size_t)nl * SK_LINE_BYTES;
             for (uint64_t j = 0; j < kl; j++) {
-                const uint8_t *rec = L.data + j * SK_LINE_BYTES;
+                const uint8_t *rec = sl + j * SK_LINE_BYTES;
                 memcpy(out, rec, SK_LINE_BYTES);
                 uint32_t ro = sk_get_u32(rec + LF_REF_OFF);
                 sk_put_u32(out + LF_REF_OFF, (uint32_t)((uint64_t)np + ro));
                 out += SK_LINE_BYTES;
             }
         }
-        nmbin_close(&A); nmbin_close(&L); nmbin_close(&P);
+        if (tmp_loaded) { nmbin_close(&A); nmbin_close(&L); nmbin_close(&P); }
         na += ka; nl += kl; np += kp;
     }
     free(need);
@@ -566,14 +700,17 @@ static int src_open_from_nm(MapSrc *s, const char *nm_path)
     return 0;
 }
 
-/* 按省首次进视口 / 首次算路时解压 routing 段大文件。
+/* 显示层加载（.nm）：nodes/edges/tiles/edgelist/names 是现有数据格式下
+ * 浏览渲染的最小集合——disp 的 polyrefs 指向 nodes 下标，路名 id 在 edges。
+ * 只解这些，不算路必需的 rev/restrictions/lanes；后者由
+ * src_load_routing_extra_nm() 在真正算路时补。
+ *
  * 已经解开过直接返回；Router 存活期间 routing_refs>0 不卸载，Router 销毁后
- * set_view 可卸载并在此重开。nm_rev_file 的所有权在 RevIdx / src_unload 之间
- * 只转移一次（RevIdx 接管后 MapSrc 清零，重开时重新解压）。 */
-static int src_load_routing(MapSrc *s)
+ * set_view 可卸载并在此重开。 */
+static int src_load_display_nm(MapSrc *s)
 {
     if (!s->nm) return -1;
-    if (s->nodes.data) return 0;       /* 幂等 */
+    if (s->display_loaded) return 0;   /* 幂等 */
     if (s->dmap_inflight) return -1;   /* worker 在读旧映射时必须等它结束 */
 
     const char *tmpdir = s->nm->tmp_dir[0] ? s->nm->tmp_dir : NULL;
@@ -596,36 +733,7 @@ static int src_load_routing(MapSrc *s)
         goto fail;
     }
 
-    s->has_restr = 0;
-    if (nm_routing_load(s->nm, "restrictions.bin", &nf, tmpdir) == 0) {
-        if (nm_wrap_to_nmbin(&nf, NMBIN_KIND_RESTRICTIONS, 8, &s->restrictions) == 0)
-            s->has_restr = 1;
-        else {
-            if (nf.mapped && nf.mmap_base) sk_munmap(nf.mmap_base, nf.mapped_len);
-            else free(nf.data);
-        }
-    }
-
-    s->has_lanes = 0;
-    if (nm_routing_load(s->nm, "lanes.bin", &nf, tmpdir) == 0 &&
-        nm_wrap_to_nmbin(&nf, NMBIN_KIND_LANES, 4, &s->lanes) == 0) {
-        NmFile lnf;
-        memset(&lnf, 0, sizeof(lnf));
-        if (nm_routing_load(s->nm, "lane_names.bin", &lnf, tmpdir) == 0) {
-            NMBinFile lnb;
-            if (nm_wrap_to_nmbin(&lnf, NMBIN_KIND_NAMES, 1, &lnb) == 0) {
-                if (name_pool_open_mem(&s->lnp, lnb.data, lnb.data_len) == 0)
-                    s->has_lanes = 1;
-                nmbin_close(&lnb);
-            } else {
-                if (lnf.mapped && lnf.mmap_base) sk_munmap(lnf.mmap_base, lnf.mapped_len);
-                else free(lnf.data);
-            }
-        }
-    } else if (nf.data || nf.mapped) {
-        if (nf.mapped && nf.mmap_base) sk_munmap(nf.mmap_base, nf.mapped_len);
-        else free(nf.data);
-    }
+    /* restrictions/lanes 只在算路/导航面板用，不随显示层解压。 */
 
     /* 路名池（disp 段）：NAVMIN payload 可能 zstd，必须先解包再给 NamePool。 */
     {
@@ -675,26 +783,18 @@ static int src_load_routing(MapSrc *s)
         }
     }
 
-    /* rev.bin：路由反向索引优先用现成表，省去 rev_build_mem 的几百 ms。
-     * ★ 不再把 mmap 内容复制到 malloc：整块 NmFile 直接交给 RevIdx，
-     *   8 省可省约 0.35GB 常驻内存。 */
-    memset(&s->nm_rev_file, 0, sizeof(s->nm_rev_file));
-    if (nm_routing_load(s->nm, "rev.bin", &nf, tmpdir) == 0)
-        s->nm_rev_file = nf;
-
     /* rec_count 已在元数据阶段读到；wrap 后的头应当一致，保留原值防坏包改数。
      * 卸载后重开时 saved_* 已被 memset 成 0，此时用 wrap 头里的新值，不能
      * 把刚解出来的 rec_count 反向清零（否则重载后 tiles/edgelist 全空）。 */
     if (saved_nodes.rec_count) s->nodes.hdr.rec_count = saved_nodes.rec_count;
     if (saved_edges.rec_count) s->edges.hdr.rec_count = saved_edges.rec_count;
+    s->display_loaded = 1;
+    s->loaded = 1;
     return 0;
 
 fail:
     nmbin_close(&s->nodes);
     nmbin_close(&s->edges);
-    nmbin_close(&s->restrictions);
-    nmbin_close(&s->lanes);
-    name_pool_close(&s->lnp);
     if (s->has_tiles) {
         nmbin_close(&s->tiles);
         nmbin_close(&s->edgelist);
@@ -702,19 +802,100 @@ fail:
     name_pool_close(&s->np);
     memset(&s->nodes, 0, sizeof(s->nodes));
     memset(&s->edges, 0, sizeof(s->edges));
-    memset(&s->restrictions, 0, sizeof(s->restrictions));
-    memset(&s->lanes, 0, sizeof(s->lanes));
-    memset(&s->lnp, 0, sizeof(s->lnp));
     memset(&s->tiles, 0, sizeof(s->tiles));
     memset(&s->edgelist, 0, sizeof(s->edgelist));
     memset(&s->np, 0, sizeof(s->np));
     s->nodes.hdr = saved_nodes;
     s->edges.hdr = saved_edges;
-    s->has_restr = 0;
-    s->has_lanes = 0;
     s->has_tiles = 0;
-    nmfile_release(&s->nm_rev_file);
+    s->display_loaded = 0;
+    s->loaded = s->routing_loaded ? 1 : 0;
     return -1;
+}
+
+/* 算路附加段（.nm）：restrictions/lanes/rev。显示层必须先就绪——rev 与
+ * restrictions 都是可选的，失败不致命；rev 成功才挂到 nm_rev_file。 */
+static int src_load_routing_extra_nm(MapSrc *s)
+{
+    if (!s->nm) return -1;
+    if (s->routing_loaded) return 0;   /* 幂等 */
+    if (src_load_display_nm(s) != 0) return -1;
+
+    const char *tmpdir = s->nm->tmp_dir[0] ? s->nm->tmp_dir : NULL;
+    NmFile nf;
+    memset(&nf, 0, sizeof(nf));
+
+    s->has_restr = 0;
+    if (nm_routing_load(s->nm, "restrictions.bin", &nf, tmpdir) == 0) {
+        if (nm_wrap_to_nmbin(&nf, NMBIN_KIND_RESTRICTIONS, 8, &s->restrictions) == 0)
+            s->has_restr = 1;
+        else {
+            if (nf.mapped && nf.mmap_base) sk_munmap(nf.mmap_base, nf.mapped_len);
+            else free(nf.data);
+        }
+    }
+
+    s->has_lanes = 0;
+    if (nm_routing_load(s->nm, "lanes.bin", &nf, tmpdir) == 0 &&
+        nm_wrap_to_nmbin(&nf, NMBIN_KIND_LANES, 4, &s->lanes) == 0) {
+        NmFile lnf;
+        memset(&lnf, 0, sizeof(lnf));
+        if (nm_routing_load(s->nm, "lane_names.bin", &lnf, tmpdir) == 0) {
+            NMBinFile lnb;
+            if (nm_wrap_to_nmbin(&lnf, NMBIN_KIND_NAMES, 1, &lnb) == 0) {
+                if (name_pool_open_mem(&s->lnp, lnb.data, lnb.data_len) == 0)
+                    s->has_lanes = 1;
+                nmbin_close(&lnb);
+            } else {
+                if (lnf.mapped && lnf.mmap_base) sk_munmap(lnf.mmap_base, lnf.mapped_len);
+                else free(lnf.data);
+            }
+        }
+    } else if (nf.data || nf.mapped) {
+        if (nf.mapped && nf.mmap_base) sk_munmap(nf.mmap_base, nf.mapped_len);
+        else free(nf.data);
+    }
+
+    /* rev.bin：路由反向索引优先用现成表，省去 rev_build_mem 的几百 ms。
+     * ★ 不再把 mmap 内容复制到 malloc：整块 NmFile 直接交给 RevIdx，
+     *   8 省可省约 0.35GB 常驻内存。 */
+    memset(&s->nm_rev_file, 0, sizeof(s->nm_rev_file));
+    if (nm_routing_load(s->nm, "rev.bin", &nf, tmpdir) == 0)
+        s->nm_rev_file = nf;
+
+    s->routing_loaded = 1;
+    s->loaded = 1;
+    return 0;
+}
+
+/* 完整加载（显示 + 算路附加段）。保留旧入口给 ensure_loaded/preload_all。 */
+static int src_load_routing(MapSrc *s)
+{
+    if (!s->nm) return -1;
+    if (src_load_display_nm(s) != 0) return -1;
+    return src_load_routing_extra_nm(s);
+}
+
+/* 显示层通用入口：.nm 只解显示最小集；目录模式沿用 src_open_files 全量打开。 */
+static int src_load_display(MapSrc *s)
+{
+    if (!s) return -1;
+    if (s->display_loaded) return 0;
+    if (s->nm) return src_load_display_nm(s);
+    return src_open_files(s);
+}
+
+/* 算路入口：先保证显示层，再补 routing 附加段。目录模式的附加段已在
+ * src_open_files 中随全量打开完成，这里只需置标志。 */
+static int src_load_routing_all(MapSrc *s)
+{
+    if (!s) return -1;
+    if (s->routing_loaded) return 0;
+    if (src_load_display(s) != 0) return -1;
+    if (s->nm) return src_load_routing_extra_nm(s);
+    s->routing_loaded = 1;
+    s->loaded = 1;
+    return 0;
 }
 
 static int src_open_files(MapSrc *s)
@@ -860,6 +1041,11 @@ static int src_open_files(MapSrc *s)
         s->bbox[0] = -900000000; s->bbox[1] = -1800000000;
         s->bbox[2] =  900000000; s->bbox[3] =  1800000000;
     }
+    /* 目录格式本来就是 nodes/edges/tiles/... 全量打开，显示与 routing
+     * 同时就绪；.nm 已在上面的分支按需拆分。 */
+    s->display_loaded = 1;
+    s->routing_loaded = 1;
+    s->loaded = 1;
     return 0;
 
 fail:
@@ -950,6 +1136,9 @@ static int src_unload(MapSrc *s)
     s->has_restr = 0;
     s->has_features = 0;
     s->has_tiles = 0;
+    s->display_loaded = 0;
+    s->routing_loaded = 0;
+    s->loaded = 0;
     s->area_bbox = NULL;
     s->line_bbox = NULL;
     s->contour_bbox = NULL;
@@ -1053,7 +1242,7 @@ int mapset_detail_prov(const MapSet *ms, int32_t lat_e7, int32_t lon_e7,
 
     for (int i = 0; i < ms->n; i++) {
         const MapSrc *s = &ms->srcs[i];
-        if (!s->loaded) continue;              /* 该省已卸载（视口外），跳过 */
+        if (!s->display_loaded) continue;      /* 该省已卸载（视口外），跳过 */
         if (s->dup_of < 0) continue;            /* 只看被包含的小省 */
         if (lat_e7 < s->bbox[0] || lon_e7 < s->bbox[1] ||
             lat_e7 > s->bbox[2] || lon_e7 > s->bbox[3])
@@ -1160,9 +1349,11 @@ static int mapset_add_from_nm(MapSet *ms, const char *nm_path, const char *name)
     s->dup_of = -1;
     snprintf(s->name, sizeof(s->name), "%s", name);
     if (src_open_from_nm(s, nm_path) != 0) return -1;
-    /* .nm 元数据已经就绪（bbox/索引/名字池），但 routing 大文件仍不解压。
-     * loaded=0：首次 mapset_set_view / mapset_ensure_loaded 才触发 src_open_files。 */
+    /* .nm 元数据已经就绪（bbox/索引/名字池），但显示/路由数据仍不解压。
+     * 首次 set_view 解显示层；首次算路再补 rev/restrictions/lanes。 */
     s->loaded = 0;
+    s->display_loaded = 0;
+    s->routing_loaded = 0;
 
     if (ms->n == 0) {
         memcpy(ms->bbox, s->bbox, sizeof(ms->bbox));
@@ -1374,7 +1565,7 @@ static int bbox_overlap(const int32_t a[4], const int32_t b[4])
 }
 
 /* 后台解码线程的"发布 / 派发 / worker"（定义见文件末尾 PBF 显示层节）。 */
-static void mapset_publish_display(MapSet *ms);
+static int  mapset_publish_display(MapSet *ms);
 static void mapset_dispatch_display(MapSet *ms, int prov);
 static void dmap_worker(void *arg);
 
@@ -1483,7 +1674,10 @@ void mapset_set_view_prefetch(MapSet *ms, const int32_t vb[4],
                               const MapPrefetch *pf)
 {
     if (!ms || ms->n == 0) return;
-    mapset_publish_display(ms);   /* 把后台线程已解完的省挂上显示层 */
+    /* 把后台线程已解完的省挂上显示层。若本帧确实发布了一份结果，就
+     * 不在同一帧继续派发下一省：用户可能看完这一省就关窗/拖走，立刻
+     * 再启动一份几十 MB 解码只会制造“退出时还在解码”的尾巴。 */
+    int published = mapset_publish_display(ms);
     /* 边距：无方向时等价于旧的"四周各扩 50%"；有方向时前方多读、后方少读。
      * 让即将滚入的相邻省/瓦片提前打开，也覆盖吸附/导航预览。 */
     int32_t eb[4];
@@ -1498,20 +1692,24 @@ void mapset_set_view_prefetch(MapSet *ms, const int32_t vb[4],
         /* bbox 会嵌套重叠（京/津 ⊂ 冀），先用轻量 tiles.bin 探针排除
          * “bbox 盖到但视口内没有该省边”的省，别为空白区域解整省 routing。 */
         if (ov && s->has_tiles_probe && !tiles_probe_view_has_data(s, eb)) ov = 0;
-        if (ov && !s->loaded) {
-            s->loaded = (src_open_files(s) == 0);
+        if (ov && !s->display_loaded) {
+            /* P1：交互期新进省不加载。.nm 的显示层仍要解 nodes/edges（disp
+             * polyrefs 的下标空间），一次几百 ms；拖动中同步做就是“卡死”。
+             * 先留空，松手后下一帧再加载。 */
+            s->unload_pending = 0;
+            if (!ms->interacting && src_load_display(s) == 0)
+                s->loaded = 1;
         } else if (ov) {
             /* 视口回来了：取消上一帧记下的"待卸"（那时欠的是别人的账）。 */
             s->unload_pending = 0;
-        } else if (s->loaded && !s->unload_pending && !routing_pinned(ms)) {
+        } else if (s->display_loaded && !s->unload_pending && !routing_pinned(ms) &&
+                   !ms->interacting && !ms->keep_loaded) {
             /* ★ 只有真的卸掉了才改 loaded（2026-11-16）：解码在途时 src_unload
              *   返回 0，loaded 必须保持 1——文件确实还映射着，谎报 0 会让下一次
              *   视口进省重复 mmap 并拆掉 worker 依赖的 pin。推迟的账由
              *   mapset_publish_display 在解码结束时结算。
-             * ★ P1-2：.nm 也允许卸载。rev.bin 的所有权在 P0-2 已明确：
-             *   Router 存活期间 routing_refs>0，这里不会走到卸载；Router
-             *   销毁后 RevIdx 已 munmap/清零，src_unload 只会释放未被接管的
-             *   nm_rev_file，重开时重新解压。 */
+             * ★ P2：keep_loaded=1（高内存机器）时视口离开也不卸，省界来回
+             *   拖动不再重复解压 nodes/edges/rev。 */
             if (src_unload(s)) s->loaded = 0;
         }
         /* PBF 显示层：视口进省 ⇒ 后台线程异步解码（见 dmap_worker）。
@@ -1521,7 +1719,7 @@ void mapset_set_view_prefetch(MapSet *ms, const int32_t vb[4],
          * ★ pbf_display_mode=1 的省走这条（含原本有 disp tile 的省——PBF
          * 显示层启用时一律由 PBF 提供显示层，不走下方 tile 同步加载；
          * 见 823 处对 !pbf_display_mode 的互斥条件）。 */
-        if (ov && ms->pbf_dir[0] && s->pbf_display_mode) {
+        if (ov && ms->pbf_dir[0] && s->pbf_display_mode && !published) {
             if (!s->dmap_from_pbf) {
                 mapset_dispatch_display(ms, i);   /* 无任务在途才派发，异步 */
             } else {
@@ -1537,7 +1735,7 @@ void mapset_set_view_prefetch(MapSet *ms, const int32_t vb[4],
          * 既异步解码 PBF 又同步加载 tile，双路写 s->areas/lines/has_features 会
          * 赛跑（实测 dmap_selftest 偶发 FAIL）。--pbf-display 语义即"用 PBF 不用
          * 预建显示层"，故 tile 路径在此被抑制。 */
-        if (ov && s->has_disp_tiles && !s->pbf_display_mode) {
+        if (ov && s->display_loaded && s->has_disp_tiles && !s->pbf_display_mode) {
             src_load_disp_tiles(s, eb);
         }
     }
@@ -1570,12 +1768,23 @@ void mapset_set_view_prefetch(MapSet *ms, const int32_t vb[4],
     }
 }
 
+void mapset_ensure_display_loaded(MapSet *ms, int prov)
+{
+    if (!ms || prov < 0 || prov >= ms->n) return;
+    MapSrc *s = &ms->srcs[prov];
+    if (s->display_loaded) return;
+    /* P1：交互期绝不在这里同步解压；调用方按“未就绪”降级即可。 */
+    if (ms->interacting) return;
+    if (src_load_display(s) == 0) s->loaded = 1;
+}
+
 void mapset_ensure_loaded(MapSet *ms, int prov)
 {
     if (!ms || prov < 0 || prov >= ms->n) return;
     MapSrc *s = &ms->srcs[prov];
-    if (!s->loaded)
-        s->loaded = (src_open_files(s) == 0);
+    /* 语义是“算路可用”：显示层 + rev/restrictions/lanes 全部补齐。
+     * 只补显示层的是 mapset_ensure_display_loaded（供视口/coverage 使用）。 */
+    if (src_load_routing_all(s) == 0) s->loaded = 1;
 }
 
 void mapset_routing_pin(MapSet *ms)
@@ -1606,7 +1815,10 @@ void mapset_preload_all(MapSet *ms)
      * 不能把它们卸掉。这里只负责解压，不再自行改 pin。 */
     for (int i = 0; i < ms->n; i++) {
         MapSrc *s = &ms->srcs[i];
-        if (!s->loaded) s->loaded = (src_open_files(s) == 0);
+        /* 判据用 routing_loaded 而不是 loaded：显示层可能已由 set_view
+         * 提前打开，loaded=1 但 rev/restrictions/lanes 还没补。 */
+        if (!s->routing_loaded && src_load_routing_all(s) == 0)
+            s->loaded = 1;
     }
     /* .nm 加载期没解 tiles/edgelist，重复省检测必须等这里全部就绪再做；
      * 目录图集在 mapset_load 已做过，这里重复调用结果相同（幂等）。 */
@@ -1650,7 +1862,9 @@ int mapset_ensure_display(MapSet *ms, int prov)
     if (!ms->pbf_dir[0]) return -1;
     MapSrc *s = &ms->srcs[prov];
     if (s->dmap_from_pbf) return 0;      /* 已就绪 */
-    if (!s->loaded) return -1;            /* 路由 nodes 没打开，没有下标空间 */
+    /* nodes/edges 是 PBF 解码的下标空间；显示层就绪即可解码，不再要求
+     * rev/restrictions/lanes 一起加载。 */
+    if (!s->display_loaded && src_load_display(s) != 0) return -1;
 
     char pbf[4096];
     char nm[512];
@@ -1697,11 +1911,11 @@ int mapset_dmap_progress(const MapSet *ms, int prov)
 
 /* 把 worker 已解完的省挂上显示层。只在主线程（set_view 顶部）调用。
  * 与 dmap_worker 通过 dmap_mtx 串行化，作业槽的读改写都在锁内完成。 */
-static void mapset_publish_display(MapSet *ms)
+static int mapset_publish_display(MapSet *ms)
 {
-    if (!ms->dmap_mtx) return;
+    if (!ms->dmap_mtx) return 0;
     sk_mutex_lock(ms->dmap_mtx);
-    if (!ms->job_done) { sk_mutex_unlock(ms->dmap_mtx); return; }
+    if (!ms->job_done) { sk_mutex_unlock(ms->dmap_mtx); return 0; }
 
     int      p   = ms->job_done_prov;
     PbfMap   res = ms->job_result;
@@ -1710,7 +1924,7 @@ static void mapset_publish_display(MapSet *ms)
     memset(&ms->job_result, 0, sizeof(PbfMap));   /* 缓冲所有权已交出 */
     sk_mutex_unlock(ms->dmap_mtx);
 
-    if (p < 0 || p >= ms->n) return;
+    if (p < 0 || p >= ms->n) return 1;
     MapSrc *s = &ms->srcs[p];
     s->dmap_inflight = 0;                          /* 解码结束，解除 pin */
     if (ok) {
@@ -1733,7 +1947,8 @@ static void mapset_publish_display(MapSet *ms)
        用 ms->view_last 判断"还在不在视口"：publish 跑在 set_view 顶部，这里的
        view_last 是上一帧的展开视口。若这帧其实又滚回来了，最坏是多一次
        unload→下帧 src_open_files 重开，状态仍然一致（不会悬垂）。 */
-    if (s->unload_pending && !bbox_overlap(s->bbox, ms->view_last)) {
+    if (s->unload_pending && !bbox_overlap(s->bbox, ms->view_last) &&
+        !ms->keep_loaded) {
         s->unload_pending = 0;
         if (s->nm) {
             /* .nm routing 常驻，只结算显示层（理由见 mapset_set_view）。 */
@@ -1743,6 +1958,7 @@ static void mapset_publish_display(MapSet *ms)
             s->loaded = 0;
         }
     }
+    return 1;
 }
 
 /* 派发一省去后台解码：仅当没有任务在途 / 待发布 / 已失败 / 已就绪时才派发。
@@ -1813,7 +2029,7 @@ static void dmap_worker(void *arg)
 
         int    ok = 0;
         PbfMap m; memset(&m, 0, sizeof(m));
-        if (p < ms->n && ms->srcs[p].loaded) {
+        if (p < ms->n && ms->srcs[p].display_loaded) {
             MapSrc *s = &ms->srcs[p];
             char pbf[4096], sk_[512];
             int k = snprintf(sk_, sizeof(sk_), "%s.osm.pbf", s->name);
@@ -2056,7 +2272,8 @@ void mapset_totals(const MapSet *ms, uint64_t *nodes, uint64_t *edges)
 {
     uint64_t n = 0, e = 0;
     for (int i = 0; i < ms->n; i++) {
-        if (!ms->srcs[i].loaded) continue;
+        /* .nm lazy 下 loaded=0 时 hdr 也已经在元数据阶段读好；状态栏不应
+         * 因为“还没进过该省”显示 0 边。 */
         n += ms->srcs[i].nodes.hdr.rec_count;
         e += ms->srcs[i].edges.hdr.rec_count;
     }
@@ -2068,7 +2285,7 @@ const char *mapset_edge_lanes(const MapSet *ms, int prov, uint32_t edge)
 {
     if (!ms || prov < 0 || prov >= ms->n) return NULL;
     const MapSrc *s = &ms->srcs[prov];
-    if (!s->loaded || !s->has_lanes || !s->lnp.ready || !s->lanes.data) return NULL;
+    if (!s->routing_loaded || !s->has_lanes || !s->lnp.ready || !s->lanes.data) return NULL;
     if ((uint64_t)edge >= s->lanes.hdr.rec_count) return NULL;
     uint32_t sid = sk_get_u32(s->lanes.data + (size_t)edge * 4);
     if (sid == 0 || sid >= s->lnp.n) return NULL;      /* 0 = 无车道信息；n 是含 id0 的计数 */
@@ -2113,7 +2330,7 @@ int mapset_query_tile(const MapSet *ms, int tx, int ty, MapsetTileFn fn, void *u
     int total = 0;
     for (int i = 0; i < ms->n; i++) {
         const MapSrc *s = &ms->srcs[i];
-        if (!s->loaded || !s->has_tiles || s->tiles.hdr.rec_count < 2 ||
+        if (!s->display_loaded || !s->has_tiles || s->tiles.hdr.rec_count < 2 ||
             !s->tiles.data) continue;
 
         const uint8_t *td = s->tiles.data;

@@ -20,6 +20,20 @@
  * 宁可少一个省，也不要静默画错图。
  */
 
+/* P3：disp.idx 里的单个显示 tile 解压缓存。
+ * 以前每次视口相交 tile 集合变化，都把集合内**所有** tile 重新 zstd 解压；
+ * 平移一格就重解几十 MB。这里按 (c,r) 缓存已解出的记录区（不含
+ * NAVMBIN 头），LRU 淘汰，重建拼接缓冲时直接 memcpy + 重基 ref_off。 */
+typedef struct {
+    int32_t   c, r;
+    uint64_t  used;        /* LRU 时间戳，越大越新 */
+    uint8_t  *areas;       /* na * SK_AREA_BYTES，可为 NULL */
+    uint8_t  *lines;       /* nl * SK_LINE_BYTES，可为 NULL */
+    uint8_t  *poly;        /* np * 4，可为 NULL */
+    uint32_t  na, nl, np;
+    size_t    bytes;       /* 该条缓存占用的总字节数 */
+} MapDispTile;
+
 typedef struct {
     char      name[64];      /* 目录名（省名） */
     char      dir[4096];     /* 省目录绝对路径：派生文件（rev.bin 等）要按它找 */
@@ -62,8 +76,15 @@ typedef struct {
      * has_tiles_probe=0 时所有判定退回 bbox（旧行为）。 */
     NMBinFile tiles_probe;
     int       has_tiles_probe;
-    int       loaded;       /* 本省份 mmap 是否已打开；mapset_set_view 按需置 1 / 清 0。
-                             * 卸载只关文件、保留 name/dir/bbox/dup_of，省份下标恒定 */
+    int       loaded;       /* 兼容旧判断 = display_loaded || routing_loaded。
+                             * 新代码请用下面两个细分标志：
+                             * - display_loaded：浏览渲染所需的 nodes/edges/
+                             *   tiles/edgelist/names/disp 已就绪；
+                             * - routing_loaded：算路附加段（restrictions/lanes/
+                             *   rev 等）也已就绪。
+                             * 卸载只清标志、保留 name/dir/bbox/dup_of，省份下标恒定。 */
+    int       display_loaded;
+    int       routing_loaded;
     int       dup_of;       /* >=0：本省数据被 srcs[dup_of] 完全包含（同一份
                              * OSM 数据被多边形裁切时的常见结果，实测
                              * 北京/天津 ⊂ 河北 100%）。路由缝合时跳过本省的
@@ -87,11 +108,22 @@ typedef struct {
      * 拼接缓冲 dareas/dlines/dpoly 是手 malloc 的（NMBinFile.mapped=0，
      * nmbin_close 只置空不释放），卸载时由 src_unload/close 负责 free。 */
     int       has_disp_tiles;
+    /* .nm 模式下 disp.idx 解压一次常驻：原来每帧 set_view 都 fopen+zstd
+     * 解压这段文本，低配机器拖动时 CPU 全耗在这。目录模式仍逐帧读文件。 */
+    char     *disp_idx_text;
+    size_t    disp_idx_len;
     int64_t   disp_tile_e7, disp_lat0, disp_lon0;  /* 网格参数（e7） */
     int       disp_ncols, disp_nrows;
     uint8_t  *dareas, *dlines, *dpoly;   /* 拼接缓冲（手动 malloc/free） */
     size_t    dea, del, depo;             /* 三个缓冲当前字节数 */
     int64_t   disp_sig;      /* 上次拼接的 tile 集合签名，避免每帧重建 */
+    /* P3：已解压 tile 的 LRU 缓存。视口每次新增/移出 tile 时，拼接缓冲
+     * 仍要重建，但 tile 的 zstd 解压只做一次；平移回来的 tile 直接命中。
+     * 上限按字节计（默认 32MB/省，可用 SKEDADDLE_DTILE_CACHE_MB 覆盖）。 */
+    MapDispTile *dtiles;
+    int         n_dtiles, cap_dtiles;
+    size_t      dtiles_bytes, dtiles_cap;
+    uint64_t    dtile_clock;
 
     /* ---- .nm 单文件模式（2a-2）----
      * s->nm != NULL 时，本省从 <省名>.nm 加载（routing 内存块所有权已转移
@@ -114,6 +146,13 @@ typedef struct {
      * Router 销毁后 refs 归零，浏览时恢复"只加载视口内省份"。
      * 不在每个算路请求上另加 pin：pending 请求会被合并，按请求计数会漏。 */
     int     routing_refs;
+    /* 交互期由 paint_frame 置位：set_view 不卸载已加载省份，避免跨边界
+     * 来回拖动时反复 zstd 解压 nodes/edges/rev。静止帧自动清零。 */
+    int     interacting;
+    /* 高内存机器保留已加载省份：为 1 时视口离开也不 src_unload。48G 机器
+     * 没必要按“只留视口省”省内存，保留后省界来回拖动不再重复解压。
+     * 默认 0；app_init 按物理内存和 SKEDADDLE_KEEP_MAPS 设置。 */
+    int     keep_loaded;
     SkMutex *routing_mtx;      /* 保护 routing_refs（主线程 set_view vs 算路线程 pin/unpin） */
     /* ---- PBF 显示层按需解码 + LRU ----
      * pbf_dir：各省原始 PBF 所在目录（形如 sources/，内含 <省名>.osm.pbf）。
@@ -195,7 +234,12 @@ void mapset_set_view_prefetch(MapSet *ms, const int32_t vb[4],
 void mapset_prefetch_bbox(const int32_t vb[4], const MapPrefetch *pf,
                           int32_t out[4]);
 
-/* 按省下标确保该省已加载（maneuver/snap 访问特定省前调用，避免卸载后悬垂访问）。 */
+/* 按省下标确保该省显示层已加载（浏览/coverage 只需要 nodes/edges/tiles/
+ * edgelist/names，不需要 rev/restrictions/lanes）。交互期不触发同步加载。 */
+void mapset_ensure_display_loaded(MapSet *ms, int prov);
+
+/* 按省下标确保该省算路数据已加载（maneuver/snap 访问特定省前调用，
+ * 会补齐显示层 + rev/restrictions/lanes）。 */
 void mapset_ensure_loaded(MapSet *ms, int prov);
 
 /* .nm 按省 lazy：首次算路前把所有省 routing 解开（跨省 A* 需要所有省同时

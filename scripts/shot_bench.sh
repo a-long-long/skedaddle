@@ -21,6 +21,9 @@ SKEDADDLE_ENV_QUIET=1 . "$ROOT/env.sh" 2>/dev/null || true
 # （Qt 初始化前就返回，不建窗口、不依赖显示环境），flag 与旧 map_shot 完全一致，
 # 所以本脚本的用例表和日志正则都不用改。
 SHOT="$ROOT/build/skedaddle"
+if [ ! -x "$SHOT" ] && [ -x "$ROOT/build-release/skedaddle" ]; then
+    SHOT="$ROOT/build-release/skedaddle"
+fi
 [ -x "$SHOT" ] || { echo "缺 $SHOT，先构建（./scripts/regress.sh --build）"; exit 1; }
 
 ALL="$ROOT/products/graph"
@@ -37,7 +40,7 @@ all-z11|$ALL|39.90|116.40|11
 all-z13|$ALL|39.90|116.40|13
 "
 
-printf '%-14s %8s %8s %8s %8s %10s %10s\n' 用例 第2帧 路 面 线 画出边 去重跳过
+printf '%-14s %8s %8s %8s %8s %10s %10s %10s\n' 用例 第2帧 路 面 线 画出边 实画边 去重跳过
 echo "$CASES" | while IFS='|' read -r name graph lat lon zoom; do
     [ -n "$name" ] || continue
     log="$OUT/$name.log"
@@ -56,9 +59,10 @@ echo "$CASES" | while IFS='|' read -r name graph lat lon zoom; do
     roads=$(echo "$br" | awk '{print $2}')
     lines=$(echo "$br" | awk '{print $3}')
     drawn=$(sed -n 's/^edges_drawn *\([0-9]*\).*/\1/p' "$log" | head -1)
+    rast=$(sed -n 's/^edges_rasterized *\([0-9]*\).*/\1/p' "$log" | head -1)
     dd=$(sed -n 's/^dedup_skipped *\([0-9]*\).*/\1/p' "$log" | head -1)
-    printf '%-14s %8s %8s %8s %8s %10s %10s\n' \
+    printf '%-14s %8s %8s %8s %8s %10s %10s %10s\n' \
         "$name" "${f2:-?}" "${roads:-?}" "${areas:-?}" "${lines:-?}" \
-        "${drawn:-?}" "${dd:-?}"
+        "${drawn:-?}" "${rast:-?}" "${dd:-?}"
 done
 echo "BMP 目录: $OUT"

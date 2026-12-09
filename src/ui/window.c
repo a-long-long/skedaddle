@@ -7,6 +7,7 @@
 
 #include "ui/voice_wire.h"
 #include "render/paint.h"
+#include "render/band.h"
 #include "render/paint_terrain.h"
 #include "render/reference_map.h"
 #include "render/navdraw.h"
@@ -70,6 +71,9 @@ int app_init(App *a, const char *graph_dir, int w, int h,
     a->max_class = settings_get_int(a->cfg, "max_class", 4);
     a->lod_area  = settings_get_int(a->cfg, "lod_area", 4);
     paint_set_area_dot_px(a->lod_area);   /* 面要素 LOD 档位（渲染静态档） */
+    /* 低配 A/B / 强制预览档：等价于一直处于交互状态（无标注/线/等高线、
+     * 串行、省份不卸载）。不设则只在鼠标拖动/滚轮期间自动生效。 */
+    if (getenv("SKEDADDLE_LOWQ")) a->force_lowq = 1;
     a->pref_toll     = settings_get_int(a->cfg, "pref_toll", 0);
     a->pref_ferry    = settings_get_int(a->cfg, "pref_ferry", 0);
     a->pref_unpaved  = settings_get_int(a->cfg, "pref_unpaved", 0);
@@ -122,6 +126,12 @@ int app_init(App *a, const char *graph_dir, int w, int h,
        加载前先自愈一次：源 pbf 还在、产物没了/坏了就当场重建，判据与
        scripts/sync_maps.sh 完全一致（见 map/autobuild.h）。 */
     if (mapset_load_repair(&a->ms, graph_dir, ab, NULL) != 0) return -1;
+    /* P2：高内存机器保留已加载省份。48G 机器不需要“只留视口省”来省内存，
+     * 保留后省界来回拖动不会反复解压 nodes/edges/rev。测试/受限环境可用
+     * SKEDADDLE_KEEP_MAPS=0 关掉。 */
+    a->ms.keep_loaded = sk_mem_total_mb() >= 16384.0;
+    const char *keep_maps = getenv("SKEDADDLE_KEEP_MAPS");
+    if (keep_maps && *keep_maps) a->ms.keep_loaded = atoi(keep_maps) != 0;
     mapset_totals(&a->ms, &a->total_nodes, &a->total_edges);
 
     /* 地形栅格（.terr）：从图集根目录下的 terrain/ 子目录加载。
@@ -1525,7 +1535,7 @@ static void paint_dmap_overlay(Raster *rs, App *a)
     int W = a->view.w, H = a->view.h;
     for (int i = 0; i < a->ms.n; i++) {
         MapSrc *s = &a->ms.srcs[i];
-        if (!s->loaded || !s->pbf_display_mode || s->has_features) continue;
+        if (!s->display_loaded || !s->pbf_display_mode || s->has_features) continue;
         int prog  = mapset_dmap_progress(&a->ms, i);
         int failed = s->dmap_failed;
 
@@ -1570,6 +1580,16 @@ static void paint_frame(Raster *rs, App *a, PaintStats *st)
     paint_ctx_init(&pctx);
     paint_roadpix_begin();
 
+    /* 低配机器交互降质：拖动/滚轮/旋转时省掉最贵的尾阶段和线程开销。
+     * 松手后 Qt 会再排一帧全质重绘，所以用户看到的是"跟手预览 + 定稿"。 */
+    int low = (a->interacting || a->force_lowq) ? 1 : 0;
+    band_set_interactive(low);
+    paint_set_area_dot_px(low ? 12 : a->lod_area);
+    /* 注意：这是“是否真的在拖拽/滚轮”，不是“是否强制预览档”。
+     * SKEDADDLE_LOWQ 只降绘制质量，不应阻止新省显示层加载，否则离屏
+     * 预览/首帧会整块空白。 */
+    a->ms.interacting = a->interacting ? 1 : 0;
+
     /* 分阶段计时：帧时间的瓶颈只能这样定位（本机 perf 装不全）。
      * 走平台层的单调时钟（clock_gettime / QueryPerformanceCounter），
      * 不在业务代码里直接调 POSIX 时钟。 */
@@ -1598,11 +1618,11 @@ static void paint_frame(Raster *rs, App *a, PaintStats *st)
      *   算路结束后下一帧再恢复正常的按需加载/卸载。 */
     int nav_busy = nav_busy_snapshot(a);
     if (!nav_busy) {
-        /* 方向性预取：前方多读 1 屏，后方/侧向保底。没有有效方向（刚启动、
-         * 停车超过 TTL）时退回旧的对称 50% 边距，行为与之前一致。 */
-        MapPrefetch pf = { -1.0, 0.0, 0.5, 0.5 };
+        /* 方向性预取：前方多读 1 屏，后方/侧向保底。交互帧不做前瞻扩展，
+         * 且 mapset 内在 ms->interacting 时跳过卸载，避免边界来回解压抖动。 */
+        MapPrefetch pf = { -1.0, 0.0, low ? 0.0 : 0.5, low ? 0.0 : 0.5 };
         double dir;
-        if (app_get_move_dir(a, &dir)) {
+        if (!low && app_get_move_dir(a, &dir)) {
             pf.dir_deg = dir;
             pf.ahead   = APP_PREFETCH_AHEAD;
             pf.behind  = APP_PREFETCH_BEHIND;
@@ -1628,7 +1648,7 @@ static void paint_frame(Raster *rs, App *a, PaintStats *st)
        天津的节点 id 100% 同时存在于河北），同一条路/同一个建筑要连画两遍。 */
     int hits = 0;
     for (int i = 0; i < a->ms.n; i++) {
-        if (!a->ms.srcs[i].loaded) continue;   /* 视口外已卸载的省不计 */
+        if (!a->ms.srcs[i].display_loaded) continue;   /* 视口外已卸载的省不计 */
         if (bbox_hits(a->ms.srcs[i].bbox, vb)) hits++;
     }
     DedupSet *dd = NULL;
@@ -1653,7 +1673,7 @@ static void paint_frame(Raster *rs, App *a, PaintStats *st)
         MapSrc *s = &a->ms.srcs[i];
         if (!bbox_hits(s->bbox, vb)) continue;   /* 视口外的省整省跳过 */
         if (s->dup_of >= 0) continue;            /* 整省被别省包了，见下方说明 */
-        if (!s->loaded) continue;                /* 该省已卸载（set_view 判定视口外） */
+        if (!s->display_loaded) continue;                /* 该省已卸载（set_view 判定视口外） */
         if (s->has_features)
             paint_areas(rs, &a->view, &s->nodes, &s->areas, &s->polyrefs,
                        &s->area_bbox, st);
@@ -1668,45 +1688,50 @@ static void paint_frame(Raster *rs, App *a, PaintStats *st)
         MapSrc *s = &a->ms.srcs[i];
         if (!bbox_hits(s->bbox, vb)) continue;
         if (s->dup_of >= 0) continue;
-        if (!s->loaded) continue;
+        if (!s->display_loaded) continue;
         if (s->has_tiles) peer[n_peer++] = &s->tiles;
     }
     for (int i = 0; i < a->ms.n; i++) {
         MapSrc *s = &a->ms.srcs[i];
         if (!bbox_hits(s->bbox, vb)) continue;
         if (s->dup_of >= 0) continue;
-        if (!s->loaded) continue;
+        if (!s->display_loaded) continue;
         paint_roads(rs, &a->view, &s->nodes, &s->edges,
                     s->has_tiles ? &s->tiles : NULL,
                     s->has_tiles ? &s->edgelist : NULL,
                     s->np.ready ? &s->np : NULL, dd,
-                    a->max_class, st, peer, n_peer, &pctx);
+                    low && a->max_class > 1 ? a->max_class - 1 : a->max_class,
+                    st, peer, n_peer, &pctx);
     }
     TICK(ms_roads);
-    for (int i = 0; i < a->ms.n; i++) {
-        MapSrc *s = &a->ms.srcs[i];
-        if (!bbox_hits(s->bbox, vb)) continue;
-        if (s->dup_of >= 0) continue;
-        if (!s->loaded) continue;
-        if (s->has_features)
-            paint_lines(rs, &a->view, &s->nodes, &s->lines, &s->polyrefs,
-                       s->np.ready ? &s->np : NULL,
-                       &s->line_bbox, st, &pctx);
-    }
-    /* 等高线：独立于线/面要素，叠加在路网之上、地名之下。受 show_contours 门控。 */
-    if (a->show_contours) {
+    /* 线/等高线/标注是交互期最贵且最不影响"跟手感"的尾阶段：拖动时先跳过，
+     * 松手后的全质帧会把它们补回来。面/路保留，保证位置参考不丢。 */
+    if (!low) {
         for (int i = 0; i < a->ms.n; i++) {
             MapSrc *s = &a->ms.srcs[i];
             if (!bbox_hits(s->bbox, vb)) continue;
             if (s->dup_of >= 0) continue;
-            if (!s->loaded) continue;
-            if (s->has_contours)
-                paint_contours(rs, &a->view, &s->contours, &s->contour_polyrefs,
-                               &s->contour_pts, &s->contour_bbox, st, a->font);
+            if (!s->display_loaded) continue;
+            if (s->has_features)
+                paint_lines(rs, &a->view, &s->nodes, &s->lines, &s->polyrefs,
+                           s->np.ready ? &s->np : NULL,
+                           &s->line_bbox, st, &pctx);
+        }
+        /* 等高线：独立于线/面要素，叠加在路网之上、地名之下。 */
+        if (a->show_contours) {
+            for (int i = 0; i < a->ms.n; i++) {
+                MapSrc *s = &a->ms.srcs[i];
+                if (!bbox_hits(s->bbox, vb)) continue;
+                if (s->dup_of >= 0) continue;
+                if (!s->display_loaded) continue;
+                if (s->has_contours)
+                    paint_contours(rs, &a->view, &s->contours, &s->contour_polyrefs,
+                                   &s->contour_pts, &s->contour_bbox, st, a->font);
+            }
         }
     }
     TICK(ms_lines);
-    if (a->font) {
+    if (a->font && !low) {
         /* 地名库是全局一份（places.db 跨省通用），只需查一次 */
         paint_place_labels(rs, &a->view, &a->places, a->font, a->font_size, st,
                            a->show_poi, a->show_labels);
@@ -1858,6 +1883,11 @@ static void paint_frame(Raster *rs, App *a, PaintStats *st)
        Qt 前端时由真控件承担，跳过。 */
     if (!a->qt_ui)
         paint_chrome(rs, a);
+
+    /* 全局档位恢复：离屏审计/下一帧不受交互降质影响。 */
+    band_set_interactive(0);
+    paint_set_area_dot_px(a->lod_area);
+    a->ms.interacting = 0;
 }
 
 int app_render_to_buf(App *a, void *px, int w, int h, size_t stride,
