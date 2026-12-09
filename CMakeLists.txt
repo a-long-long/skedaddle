@@ -235,6 +235,18 @@ if(WIN32)
     target_compile_options(skedaddle_plat PUBLIC -Wno-format)
 endif()
 
+# ---- Piper TTS C++ 嵌入（可选）----
+# 设置 ONNXRUNTIME_ROOT / PIPER_PHONEMIZE_ROOT 环境变量后启用；
+# 否则 plat.c 自动回退 subprocess 模式（外部 piper.exe）。
+set(SK_PIPER_DIR ${CMAKE_SOURCE_DIR}/vendor/piper)
+if(EXISTS ${SK_PIPER_DIR}/CMakeLists.txt)
+    include(${SK_PIPER_DIR}/CMakeLists.txt)
+    if(TARGET sk_piper_cpp)
+        target_link_libraries(skedaddle_plat PUBLIC sk_piper_cpp)
+        target_include_directories(skedaddle_plat PUBLIC ${SK_PIPER_DIR})
+    endif()
+endif()
+
 # 叶子库 2：skedaddle_geo（src/utils/geo.c + datum.c）
 #   ★ 唯一下探：datum.c 用 i18n_tr 本地化基准名 ⇒ 依赖 skedaddle_i18n（纯叶子），
 #     不构成环；分层门禁 scripts/check_layers.sh 已按真实方向钉住 utils → i18n。

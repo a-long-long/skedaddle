@@ -835,8 +835,131 @@ static int tts_dryrun_write(const char *text)
 }
 
 /* ---- 单句模式（回退路径）：Windows 走临时 .ps1，POSIX 走命令行 TTS ---- */
+/* ---- Piper TTS（跨平台离线高质量中文） ----
+ * 优先级高于 SAPI/espeak。若用户装了 piper.exe 且放了模型文件就走 Piper，
+ * 否则回退 SAPI/espeak。模型约定：<repo>/voices/<lang>.onnx（可被环境变量
+ * SKEDADDLE_PIPER_MODEL 覆盖）。
+ * ------------------------------------------------------------------------- */
+static int piper_find_model(char *out, size_t out_sz)
+{
+    const char *env = getenv("SKEDADDLE_PIPER_MODEL");
+    if (env && *env) { snprintf(out, out_sz, "%s", env); return 1; }
+    /* 常见位置（zh_CN-huayan-medium 是当前推荐中文女声） */
+    static const char *cands[] = {
+        "voices/zh_CN.onnx",
+        "voices/zh_CN-huayan-medium.onnx",
+        "../voices/zh_CN-huayan-medium.onnx",
+        "../../voices/zh_CN-huayan-medium.onnx",
+        "D:/Tools/zh_CN-huayan-medium.onnx",
+        "D:/Tools/piper/zh_CN-huayan-medium.onnx",
+        "D:/Tools/piper/voices/zh_CN-huayan-medium.onnx",
+        NULL
+    };
+    for (int i = 0; cands[i]; i++) {
+        if (sk_file_exists(cands[i])) { snprintf(out, out_sz, "%s", cands[i]); return 1; }
+    }
+    return 0;
+}
+
+static int tts_speak_piper(const char *text)
+{
+    /* ★ C++ 嵌入模式优先：sk_piper_cpp_ready() 返回 1 说明已编译进 piper C++ API */
+#ifdef SK_PIPER_CPP_AVAILABLE
+    extern int sk_piper_cpp_ready(void);
+    extern int sk_piper_cpp_speak_to_wav(const char *text, const char *wav_path);
+    if (sk_piper_cpp_ready()) {
+        char wav[1024];
+        snprintf(wav, sizeof(wav), "%s/sk_tts_piper_%d_%llu.wav",
+                 sk_temp_dir(), (int)sk_get_pid(), (unsigned long long)sk_now_ms());
+        if (sk_piper_cpp_speak_to_wav(text, wav) == 0 && sk_file_exists(wav)) {
+            /* 用 PowerShell SoundPlayer 播 wav */
+#ifdef _WIN32
+            char ps[1024];
+            if (sk_find_in_path("powershell.exe", ps, sizeof(ps)) == 0) {
+                char psline[2048];
+                snprintf(psline, sizeof(psline),
+                    "(New-Object Media.SoundPlayer '%s').PlaySync()", wav);
+                char *pargv[] = { ps, "-NoProfile", "-NonInteractive", "-Command", psline, NULL };
+                int pc = 0; sk_spawn_wait(ps, pargv, &pc);
+            }
+#endif
+            sk_unlink(wav);
+            return 1;
+        }
+        return 0;  /* C++ 已初始化但合成失败，不再回退 subprocess（避免重复播） */
+    }
+#endif
+
+    /* 先查 PATH，找不到就试常见安装目录（D:\Tools\piper\piper.exe 等） */
+    char piper_exe[1024];
+    if (sk_find_in_path("piper", piper_exe, sizeof(piper_exe)) != 0) {
+        static const char *cands[] = {
+            "D:/Tools/piper/piper.exe",
+            NULL
+        };
+        int found = 0;
+        for (int i = 0; cands[i]; i++) {
+            if (sk_file_exists(cands[i])) {
+                snprintf(piper_exe, sizeof(piper_exe), "%s", cands[i]);
+                found = 1;
+                break;
+            }
+        }
+        if (!found) return 0;
+    }
+
+    char model[1024];
+    if (!piper_find_model(model, sizeof(model))) return 0;
+
+    /* 模型同目录下应有 config.json（piper 默认 <model>.json） */
+    char wav[1024];
+    snprintf(wav, sizeof(wav), "%s/sk_tts_piper_%d_%llu.wav",
+             sk_temp_dir(), (int)sk_get_pid(), (unsigned long long)sk_now_ms());
+
+    /* piper -m MODEL -f WAV（文本通过 stdin 喂入） */
+    char *argv[] = {
+        (char *)piper_exe,
+        "-m", (char *)model,
+        "-f", wav,
+        "-q",
+        NULL
+    };
+    SkProc *proc = sk_proc_spawn(piper_exe, argv);
+    if (!proc) return 0;
+    sk_proc_write(proc, text);
+    sk_proc_write(proc, "\n");
+    /* 关闭 stdin ⇒ piper 收到 EOF 开始合成 */
+    sk_proc_close(proc);   /* 一次性进程：写完就关，靠文件是否生成判断成功 */
+    if (!sk_file_exists(wav)) { sk_unlink(wav); return 0; }
+
+    /* Windows：用 PowerShell SoundPlayer 播 wav（SAPI 已被绕过） */
+#ifdef _WIN32
+    char ps[1024];
+    if (sk_find_in_path("powershell.exe", ps, sizeof(ps)) == 0) {
+        char psline[2048];
+        snprintf(psline, sizeof(psline),
+            "(New-Object Media.SoundPlayer '%s').PlaySync()", wav);
+        char *pargv[] = { ps, "-NoProfile", "-NonInteractive", "-Command", psline, NULL };
+        int pc = 0; sk_spawn_wait(ps, pargv, &pc);
+    }
+#else
+    /* Linux: aplay / paplay / ffplay */
+    char player[1024];
+    if (sk_find_in_path("paplay", player, sizeof(player)) == 0) {
+        char *pargv[] = { player, wav, NULL }; int pc = 0; sk_spawn_wait(player, pargv, &pc);
+    } else if (sk_find_in_path("aplay", player, sizeof(player)) == 0) {
+        char *pargv[] = { player, wav, NULL }; int pc = 0; sk_spawn_wait(player, pargv, &pc);
+    }
+#endif
+    sk_unlink(wav);
+    return 1;
+}
+
 static void tts_speak_once(const char *text)
 {
+    /* ★ Piper 优先：装了 piper.exe + 模型就用它（中文质量远好于 SAPI/espeak） */
+    if (tts_speak_piper(text)) return;
+
 #ifdef _WIN32
     char ps[1024];
     if (sk_find_in_path("powershell.exe", ps, sizeof(ps)) != 0) return;
@@ -1176,6 +1299,16 @@ int sk_tts_speak(const char *text)
 
 int sk_tts_available(void)
 {
+    /* ★ Piper 优先：装了 piper.exe + 模型就认为 TTS 可用 */
+    {
+        char piper_exe[1024];
+        int has_piper = (sk_find_in_path("piper", piper_exe, sizeof(piper_exe)) == 0);
+        if (!has_piper && sk_file_exists("D:/Tools/piper/piper.exe")) has_piper = 1;
+        if (has_piper) {
+            char model[1024];
+            if (piper_find_model(model, sizeof(model))) return 1;
+        }
+    }
 #ifdef _WIN32
     char exe[1024];
     return sk_find_in_path("powershell.exe", exe, sizeof(exe)) == 0 ? 1 : 0;
