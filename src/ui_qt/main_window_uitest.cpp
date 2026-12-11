@@ -24,6 +24,7 @@
 #include <QFileInfo>
 #include <QImage>
 #include <QKeyEvent>
+#include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMouseEvent>
@@ -183,6 +184,29 @@ int MainWindow::runUiSelfTest()
         QApplication::processEvents();
         check(m_search && !m_search->isVisible(),    "Esc 后：输入框收起");
         check(m_searchBtn && m_searchBtn->isVisible(), "Esc 后：搜索按钮恢复");
+    }
+
+    /* 搜索能力提示：sidecar 表画像必须真的从核心接到 Qt 控件上，
+     * 不能只存在于 tools/search_cli。 */
+    check(!m_indexHint.isEmpty(), "搜索：索引能力提示非空");
+    check(m_search && m_search->toolTip() == m_indexHint,
+          "搜索：索引能力提示已接到输入框");
+    check(m_search && (m_search->placeholderText().contains(QStringLiteral("索引"))
+                       || m_search->toolTip().contains(QStringLiteral("索引"))
+                       || m_search->toolTip().contains(QStringLiteral("基础搜索"))),
+          "搜索：输入框能提示索引状态");
+
+    /* 逆地理入口：按钮 → app_reverse_here → 结果浮层。 */
+    check(m_revBtn != nullptr, "逆地理：按钮存在");
+    check(m_revBtn && !m_revBtn->toolTip().isEmpty(), "逆地理：按钮有悬停提示");
+    if (m_revBtn) {
+        emit m_revBtn->clicked();
+        QApplication::processEvents();
+        check(m_a->su.reverse[0] != '\0', "逆地理：视口中心返回地址");
+        check(m_reverseLabel && m_reverseLabel->isVisible()
+              && !m_reverseLabel->text().isEmpty(),
+              "逆地理：结果浮层可见");
+        if (m_reverseLabel) m_reverseLabel->hide();
     }
 
     /* ⑤ 每个**我们自己的**按钮都有悬停提示。
@@ -584,6 +608,38 @@ int MainWindow::runUiSelfTest()
         m_a->need_redraw = 1;
     }
 
+    /* ⑫d 多方案入口：C 核心算 4 条（最快/最短/避收费/避非铺装），Qt 此前
+     *     完全够不到（C 自绘面板在 qt_ui=1 时被跳过）。这里验动态子菜单
+     *     真的按结果填充，并且点第二条能切换 sel_alt。 */
+    {
+        app_nav_clear(m_a);
+        app_nav_click(m_a, 39.90, 116.40);
+        app_nav_click(m_a, 39.95, 116.45);
+        for (int tries = 0; tries < 600; tries++) {
+            app_nav_poll(m_a);
+            if (m_a->have_alts && m_a->ralts.n > 1 && m_a->have_rr) break;
+            QThread::msleep(50);
+        }
+        refreshAltMenu();
+        QApplication::processEvents();
+        check(m_altsMenu != nullptr, "备选方案：菜单存在");
+        check(m_a->have_alts && m_altActs.size() >= 2,
+              "备选方案：算路后菜单列出多个可行方案");
+        bool sel_ok = false;
+        for (QAction *act : m_altActs)
+            if (act->isChecked() && act->data().toInt() == m_a->sel_alt) sel_ok = true;
+        check(sel_ok, "备选方案：当前选中项勾选态一致");
+        if (m_altActs.size() >= 2) {
+            int old = m_a->sel_alt;
+            m_altActs[1]->trigger();
+            QApplication::processEvents();
+            check(m_a->sel_alt != old, "备选方案：点击第二条后切换 sel_alt");
+            check(m_altActs[1]->isChecked(), "备选方案：切换后勾选态同步");
+        }
+        app_nav_clear(m_a);
+        m_a->need_redraw = 1;
+    }
+
     /* ⑬ 坐标网按钮：**纯开关**（2026-11-22 改）。左键/右键菜单都只切网格显隐，
      *    不再碰坐标系；坐标系（大地基准）收进 ☰「设置」子菜单（radio）。
      *    逐项验：按钮可勾选且勾选态=网格态；连续点击只翻转开关、datum 不动
@@ -657,17 +713,40 @@ int MainWindow::runUiSelfTest()
                   "网格刻度：贴下缘时基线收进画布内");
         }
 
-        /* 方里格刻度跟随比例尺读数（下限 1 公里）+ 纵(北)坐标标签不消失（2026-11-27）：
+        /* 比例尺标准档位（2026-12-11）+ 方里格刻度跟随同一档位
+         * （下限 1 公里）+ 纵(北)坐标标签不消失（2026-11-27）：
          * 步长换算与可见段锚点都是纯几何函数，判据改回旧写法必失败。 */
         {
-            /* 比例尺 nice 读数（110px 目标，1/2/5 取整） */
+            /* 比例尺读数只能是 50m/100m/.../1000km，不再出现 1.1 公里。 */
+            const double ladder[] = {
+                50.0, 100.0, 200.0, 500.0,
+                1000.0, 2000.0, 5000.0, 10000.0,
+                20000.0, 50000.0, 100000.0, 200000.0,
+                500000.0, 1000000.0
+            };
+            for (int i = 0; i < (int)(sizeof(ladder) / sizeof(ladder[0])); ++i) {
+                char msg[80];
+                snprintf(msg, sizeof(msg), "比例尺：标准档位 %.0f 米", ladder[i]);
+                check(fabs(sk_scale_bar_dist(ladder[i] / SK_SCALE_BAR_PX)
+                           - ladder[i]) < 1e-6,
+                      msg);
+            }
+            check(sk_scale_bar_dist(0.1) == 50.0,
+                  "比例尺：低于 50 米取下限 50 米");
+            check(sk_scale_bar_dist(100000.0) == 1000000.0,
+                  "比例尺：高于 1000 公里取上限 1000 公里");
+            check(sk_scale_bar_px(0.1) == SK_SCALE_BAR_PX
+                  && sk_scale_bar_px(10.0) == SK_SCALE_BAR_PX
+                  && sk_scale_bar_px(1000.0) == SK_SCALE_BAR_PX,
+                  "比例尺：横线在任意缩放下保持定长 110px");
+            /* 方里格 nice 步长（110px 目标，1/2/5 取整） */
             check(sk_scale_dist(10.0) == 1000.0,
-                  "比例尺读数：mpp=10 → 1 公里");
+                  "方里格步长：mpp=10 → 1 公里");
             check(sk_scale_dist(5.0) == 500.0,
-                  "比例尺读数：mpp=5 → 500 米");
+                  "方里格步长：mpp=5 → 500 米");
             check(sk_scale_dist(2.0) == 200.0,
-                  "比例尺读数：mpp=2 → 200 米");
-            /* 方里格步长 = 比例尺读数，下限 1 公里 */
+                  "方里格步长：mpp=2 → 200 米");
+            /* 方里格步长 = 方里格 nice 读数，下限 1 公里 */
             check(sk_gk_step_from_scale(10.0) == 1000.0,
                   "方里格步长：比例尺 1 公里 → 刻度 1 公里");
             check(sk_gk_step_from_scale(5.0) == 1000.0,
@@ -798,14 +877,27 @@ int MainWindow::runUiSelfTest()
         check(m_poiAct      != nullptr, "显示开关：POI 显示存在");
         check(m_labelsAct   != nullptr, "显示开关：地名标注存在");
         check(m_contourAct  != nullptr, "显示开关：等高线存在");
+        check(m_terrainAct  != nullptr, "显示开关：地形底纹存在");
         check(m_dayNightAct != nullptr, "显示开关：夜间模式存在");
         check(m_dayNightAutoAct != nullptr, "显示开关：自动昼夜存在");
         check(m_voiceAct    != nullptr, "显示开关：语音播报存在");
         if (m_contourAct)   check(m_setMenu && m_setMenu->actions().contains(m_contourAct),   "显示开关：等高线已收进「设置」");
+        if (m_terrainAct)   check(m_setMenu && m_setMenu->actions().contains(m_terrainAct),   "显示开关：地形底纹已收进「设置」");
         if (m_dayNightAct)  check(m_setMenu && m_setMenu->actions().contains(m_dayNightAct),  "显示开关：夜间模式已收进「设置」");
         if (m_dayNightAutoAct) check(m_setMenu && m_setMenu->actions().contains(m_dayNightAutoAct), "显示开关：自动昼夜已收进「设置」");
         if (m_dayNightAct)  check(m_dayNightAct->isChecked()   == !!m_a->day_night,     "显示开关：昼夜勾选态初始一致");
         if (m_contourAct)   check(m_contourAct->isChecked()    == !!m_a->show_contours, "显示开关：等高线勾选态初始一致");
+        if (m_terrainAct)   check(m_terrainAct->isChecked()    == !!m_a->show_terrain,  "显示开关：地形底纹勾选态初始一致");
+        if (m_terrainAct) {
+            int before = m_a->show_terrain;
+            m_terrainAct->trigger();
+            QApplication::processEvents();
+            check(m_a->show_terrain == !before, "显示开关：地形底纹点击后翻转");
+            check(m_terrainAct->isChecked() == !!m_a->show_terrain,
+                  "显示开关：地形底纹勾选态同步");
+            app_set_show_terrain(m_a, before);
+            m_terrainAct->setChecked(before);
+        }
         /* D 键在 白天/夜间/自动 三态间循环，且菜单勾选态随之同步（修复：原先昼夜菜单项不跟随 D 键） */
         if (m_dayNightAct && m_dayNightAutoAct) {
             const int m0 = m_a->day_night_mode;
@@ -931,9 +1023,12 @@ int MainWindow::runUiSelfTest()
 
 /* ---------------------------------------------------------------------------
  * 无头下载自检（--dl-test）已随 DownloadDialog 迁出到生产工作台而删除。
- * 网络下载链路由 skedaddle_workbench 的 UI 自检覆盖。 */
+ * 网络下载链路由 skedaddle_workbench 的 UI 自检覆盖。
+ *
+ * ★ 这里必须返回非 0：旧实现打印 dl_skipped 后 return 0，任何脚本都会把它
+ *   当成“通过”，是典型的假绿。保留 flag 但明确失败，逼调用方改用工作台。 */
 int MainWindow::runDownloadSelfTest(const QString &)
 {
-    printf("dl_skipped     下载自检已迁到生产工作台（skedaddle_workbench）\n");
-    return 0;
+    fprintf(stderr, "DL-TEST-REMOVED 下载自检已迁到生产工作台（skedaddle_workbench）\n");
+    return 1;
 }

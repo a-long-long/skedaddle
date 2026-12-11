@@ -13,12 +13,15 @@
  * 用法：
  *   ./skedaddle_search_cli [--db=products/places_auto.db] [--near=39.90,116.40] [--limit=20]
  *                [--q=中关村] [--repeat=20] [--recall-check]
+ *                [--index=products/search_index.db] [--no-index] [--index-info]
+ *                [--cat=医疗] [--tile=13489,6208]
  */
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <sqlite3.h>
 
 #include "search/search.h"
 #include "utils/geo.h"
@@ -49,6 +52,82 @@ static int parse_ll(const char *s, double *lat, double *lon)
     return 0;
 }
 
+static int parse_tile(const char *s, int *x, int *y)
+{
+    const char *sp = strchr(s, ',');
+    if (!sp || sp == s || !sp[1]) return -1;
+    char buf[64];
+    size_t n = (size_t)(sp - s);
+    if (n >= sizeof(buf) || strlen(sp + 1) >= sizeof(buf)) return -1;
+    memcpy(buf, s, n); buf[n] = '\0';
+    *x = atoi(buf);
+    *y = atoi(sp + 1);
+    return 0;
+}
+
+/* 动态索引样本：自检不再写死"王府井/北京瓦片"，换任何区域数据都能跑。 */
+static int fixture_scalar(sqlite3 *db, const char *sql, char *out, size_t cap)
+{
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return -1;
+    int rc = -1;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        const unsigned char *v = sqlite3_column_text(st, 0);
+        if (v && *v) { snprintf(out, cap, "%s", (const char *)v); rc = 0; }
+    }
+    sqlite3_finalize(st);
+    return rc;
+}
+
+static int fixture_category(sqlite3 *db, char *name, size_t ncap,
+                            char *cat, size_t ccap)
+{
+    sqlite3_stmt *st = NULL;
+    static const char *sql =
+        "SELECT f.name,c.name FROM feature f "
+        "JOIN feature_category fc ON fc.feature_id=f.id "
+        "JOIN category c ON c.id=fc.category_id "
+        "WHERE length(f.name)>=4 ORDER BY f.weight DESC,f.id LIMIT 1";
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return -1;
+    int rc = -1;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        const unsigned char *n = sqlite3_column_text(st, 0);
+        const unsigned char *c = sqlite3_column_text(st, 1);
+        if (n && c) {
+            snprintf(name, ncap, "%s", (const char *)n);
+            snprintf(cat, ccap, "%s", (const char *)c);
+            rc = 0;
+        }
+    }
+    sqlite3_finalize(st);
+    return rc;
+}
+
+static int fixture_tile(sqlite3 *db, int z, char *name, size_t ncap,
+                        int *tx, int *ty)
+{
+    sqlite3_stmt *st = NULL;
+    static const char *sql =
+        "SELECT f.name,t.tile_x,t.tile_y FROM tile_feature t "
+        "JOIN feature f ON f.id=t.feature_id "
+        "WHERE t.tile_z=?1 AND length(f.name)>=4 "
+        "ORDER BY f.weight DESC,f.id LIMIT 1";
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return -1;
+    sqlite3_bind_int(st, 1, z);
+    int rc = -1;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        const unsigned char *n = sqlite3_column_text(st, 0);
+        if (n) {
+            snprintf(name, ncap, "%s", (const char *)n);
+            *tx = sqlite3_column_int(st, 1);
+            *ty = sqlite3_column_int(st, 2);
+            rc = 0;
+        }
+    }
+    sqlite3_finalize(st);
+    return rc;
+}
+
 int main(int argc, char **argv)
 {
     const char *db = "products/places_auto.db";
@@ -59,6 +138,11 @@ int main(int argc, char **argv)
     const char *ext_path = NULL; /* --ext: 外部 POI CSV，验证新加数据可被检索 */
     const char *miss_file = NULL;/* --miss-file: 负向对照词（必须搜不到） */
     const char *reverse_s = NULL;/* --reverse=lat,lon: 逆地理编码（地址层 L2） */
+    const char *index_path = NULL;
+    const char *cat = NULL;
+    const char *tile_s = NULL;
+    int tile_x = 0, tile_y = 0;
+    int no_index = 0, index_selftest = 0, index_info = 0;
     double radius_m = 3000.0;
     int expect_empty = 0;       /* --expect-empty: 负向对照（半径内必须无地址） */
     int limit = 20, repeat = 20, recall_check = 0;
@@ -77,6 +161,12 @@ int main(int argc, char **argv)
         else if ((v = tc_arg_val(a, "--radius=")))  radius_m = atof(v);
         else if (strcmp(a, "--expect-empty") == 0) expect_empty = 1;
         else if ((v = tc_arg_val(a, "--near=")))   near_s = v;
+        else if ((v = tc_arg_val(a, "--index=")))  index_path = v;
+        else if ((v = tc_arg_val(a, "--cat=")))    cat = v;
+        else if ((v = tc_arg_val(a, "--tile=")))   tile_s = v;
+        else if (strcmp(a, "--no-index") == 0) no_index = 1;
+        else if (strcmp(a, "--index-selftest") == 0) index_selftest = 1;
+        else if (strcmp(a, "--index-info") == 0) index_info = 1;
         else if ((v = tc_arg_val(a, "--limit=")))  limit = atoi(v);
         else if ((v = tc_arg_val(a, "--repeat="))) repeat = atoi(v);
         else if (strcmp(a, "--recall-check") == 0) recall_check = 1;
@@ -91,8 +181,119 @@ int main(int argc, char **argv)
         q = qbuf;
     }
 
+    SearchQueryOpts opts = { 0 };
+    int have_opts = 0;
+    if (cat) { opts.category = cat; have_opts = 1; }
+    if (tile_s) {
+        if (parse_tile(tile_s, &tile_x, &tile_y) != 0) {
+            printf("ASSERT-FAIL    --tile 应为 X,Y\n"); return 1;
+        }
+        opts.have_tile = 1; opts.tile_x = tile_x; opts.tile_y = tile_y;
+        have_opts = 1;
+    }
+    const SearchQueryOpts *qo = have_opts ? &opts : NULL;
+
     SearchDb *d = search_open(db);
     if (!d) { printf("ASSERT-FAIL    打不开搜索库 %s\n", db); return 1; }
+    if (no_index) search_set_index_enabled(d, 0);
+    if (index_path) {
+        if (search_add_index(d, index_path) != 0)
+            FAIL("sidecar 索引打不开 %s\n", index_path);
+        else
+            printf("sidecar        %s\n", index_path);
+    }
+
+    if (index_info) {
+        SearchIndexInfo info;
+        if (search_index_info(d, &info) != 0 || !info.attached)
+            FAIL("sidecar 索引未挂接\n");
+        printf("索引清单    schema=%d tile_z=%d feature=%d tile=%d address=%d\n",
+               info.schema_version, info.tile_z, info.feature_count,
+               info.tile_count, info.address_count);
+        printf("            trigram=%d category=%d alias=%d render=%d route_profile=%d route_asset=%d\n",
+               info.trigram_count, info.category_count, info.alias_count,
+               info.render_level_count, info.routing_profile_count,
+               info.routing_asset_count);
+        if (info.feature_count <= 0 || info.alias_count <= 0 ||
+            info.render_level_count <= 0 || info.routing_profile_count <= 0)
+            FAIL("sidecar 索引清单不完整\n");
+        search_close(d);
+        if (fails) { printf("SEARCH-FAIL  %d 条断言失败\n", fails); return 1; }
+        printf("SEARCH-OK\n");
+        return 0;
+    }
+
+    /* sidecar 接入自检：只验四类查询能召回，不复用上面的纯文本包含断言。 */
+    if (index_selftest) {
+        SearchHit h[16];
+        int n = 0;
+#define INDEX_CK(label, expr) do { \
+        n = 0; (expr); \
+        printf("  %-12s %d 条 %s\n", label, n, n > 0 ? "OK" : "FAIL"); \
+        if (n <= 0) FAIL("sidecar %s 没有召回\n", label); \
+    } while (0)
+
+        printf("sidecar 自检\n");
+        char ipath_buf[1024];
+        const char *ipath = index_path ? index_path
+                                       : search_index_path_for_db(db, ipath_buf,
+                                                                  sizeof(ipath_buf));
+        sqlite3 *idx = NULL;
+        SearchIndexInfo info = { 0 };
+        search_index_info(d, &info);
+        int z = info.tile_z ? info.tile_z : 14;
+
+        char name[96] = "", cat_name[96] = "", cat[64] = "";
+        char tile_name[96] = "", addr_key[160] = "";
+        int tx = 0, ty = 0;
+        if (!ipath || sqlite3_open_v2(ipath, &idx, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+            FAIL("sidecar 索引打不开 %s\n", ipath ? ipath : "(未推导到路径)");
+        } else {
+            if (fixture_scalar(idx,
+                    "SELECT name FROM feature WHERE length(name)>=4 "
+                    "ORDER BY weight DESC,id LIMIT 1", name, sizeof(name)) != 0)
+                FAIL("取不到名称自检样本\n");
+            if (fixture_category(idx, cat_name, sizeof(cat_name), cat, sizeof(cat)) != 0)
+                FAIL("取不到分类自检样本\n");
+            if (fixture_tile(idx, z, tile_name, sizeof(tile_name), &tx, &ty) != 0)
+                FAIL("取不到瓦片自检样本\n");
+            if (fixture_scalar(idx,
+                    "SELECT core FROM address_core WHERE length(core)>=6 "
+                    "ORDER BY feature_id LIMIT 1", addr_key, sizeof(addr_key)) != 0)
+                FAIL("取不到地址自检样本\n");
+            sqlite3_close(idx);
+        }
+
+        if (*name) {
+            INDEX_CK("name", search_query_ex(d, name, NULL, 0, 0, 0, 0, 0, 16,
+                                             h, 16, &n, NULL));
+            search_set_index_enabled(d, 0);
+            INDEX_CK("fallback", search_query_ex(d, name, NULL, 0, 0, 0, 0, 0, 16,
+                                                 h, 16, &n, NULL));
+            search_set_index_enabled(d, 1);
+        }
+        if (*cat_name && *cat) {
+            SearchQueryOpts o = { 0 };
+            o.category = cat;
+            INDEX_CK("category", search_query_ex(d, cat_name, &o, 0, 0, 0, 0, 0, 16,
+                                                 h, 16, &n, NULL));
+        }
+        if (*tile_name) {
+            SearchQueryOpts o = { 0 };
+            o.have_tile = 1; o.tile_x = tx; o.tile_y = ty;
+            INDEX_CK("tile", search_query_ex(d, tile_name, &o, 0, 0, 0, 0, 0, 16,
+                                             h, 16, &n, NULL));
+        }
+        if (*addr_key) {
+            INDEX_CK("address", search_query_ex(d, addr_key, NULL, 0, 0, 0, 0, 0, 16,
+                                                h, 16, &n, NULL));
+        }
+#undef INDEX_CK
+        search_close(d);
+        if (fails) { printf("SEARCH-FAIL  %d 条断言失败\n", fails); return 1; }
+        printf("SEARCH-OK\n");
+        return 0;
+    }
 
     /* 逆地理编码：独立的一条判据，跑完直接收尾（不与关键词断言混在一起）。
        --expect-empty 是负向对照：把半径缩到极小 / 点在无数据区时必须返回 1，
@@ -148,7 +349,7 @@ int main(int argc, char **argv)
            这条断言覆盖「解析 → 索引 → 子串复核 → 打分 → top-K」全链路。 */
         for (int i = 0; i < n_ext; i++) {
             int n = 0;
-            if (search_query(d, ext[i].name, 0, 0, 0, 0, 0, 64,
+            if (search_query_ex(d, ext[i].name, qo, 0, 0, 0, 0, 0, 64,
                              hits, 64, &n, NULL) != 0)
                 FAIL("查询外部 POI「%s」返回错误\n", ext[i].name);
             int found = 0;
@@ -173,7 +374,7 @@ int main(int argc, char **argv)
             FAIL("打不开负向对照词文件 %s\n", miss_file);
         else {
             int n = 0;
-            search_query(d, mb, 0, 0, 0, 0, 0, limit, hits, 64, &n, NULL);
+            search_query_ex(d, mb, qo, 0, 0, 0, 0, 0, limit, hits, 64, &n, NULL);
             printf("\n负向对照    「%s」→ %d 条（期望 0）\n", mb, n);
             if (n != 0)
                 FAIL("负向对照：「%s」不该被搜到，却返回 %d 条\n", mb, n);
@@ -190,7 +391,7 @@ int main(int argc, char **argv)
     for (int w = 0; w < nwords; w++) {
         int n = 0;
         uint64_t ms = 0;
-        if (search_query(d, words[w], have_center, clat, clon, 0, 0, limit,
+        if (search_query_ex(d, words[w], qo, have_center, clat, clon, 0, 0, limit,
                          hits, 64, &n, &ms) != 0) {
             FAIL("查询 %s 返回错误\n", words[w]);
             continue;
@@ -214,7 +415,9 @@ int main(int argc, char **argv)
                strstr 会误报 ASSERT-FAIL（查询端与建库端共用一份规范化）。 */
             char qn[128];
             search_normalize_addr(words[w], qn, sizeof(qn));
-            if (!strstr(hits[i].name, qn))
+            /* 分类/瓦片过滤查询允许"语义命中"（如 cat:医疗 + 医院 返回药房），
+               不能再用纯文本包含做断言。 */
+            if (!have_opts && !strstr(hits[i].name, qn))
                 FAIL("%s 的第 %d 条结果「%s」不含关键词\n", qn, i, hits[i].name);
             /* 2. 排序单调：直接用结果里带回的排序分，不重算公式 */
             if (prev_score >= 0 && hits[i].score < prev_score - 1e-9)
@@ -247,7 +450,7 @@ int main(int argc, char **argv)
         for (int i = 0; i < repeat; i++) {
             int n = 0;
             uint64_t ms = 0;
-            search_query(d, "中关村", have_center, clat, clon, 0, 0, limit,
+            search_query_ex(d, "中关村", qo, have_center, clat, clon, 0, 0, limit,
                          hits, 64, &n, &ms);
             tot += ms;
             if (ms > worst) worst = ms;
@@ -266,7 +469,7 @@ int main(int argc, char **argv)
     for (size_t i = 0; i < sizeof(edge) / sizeof(edge[0]); i++) {
         int n = 0;
         uint64_t ms = 0;
-        int rc = search_query(d, edge[i], have_center, clat, clon, 0, 0, limit,
+        int rc = search_query_ex(d, edge[i], qo, have_center, clat, clon, 0, 0, limit,
                               hits, 64, &n, &ms);
         printf("  「%s」→ rc %d  %d 条  %llu ms\n", edge[i], rc, n,
                (unsigned long long)ms);
@@ -277,7 +480,7 @@ int main(int argc, char **argv)
     /* 单字必须能搜到东西（走 gram 前缀路径） */
     {
         int n = 0;
-        search_query(d, "中", have_center, clat, clon, 0, 0, limit, hits, 64, &n, NULL);
+        search_query_ex(d, "中", qo, have_center, clat, clon, 0, 0, limit, hits, 64, &n, NULL);
         if (n == 0) FAIL("单字「中」搜不到任何结果（前缀/兜底路径坏了）\n");
     }
 
@@ -290,7 +493,7 @@ int main(int argc, char **argv)
         int hit_cnt = 0;
         for (size_t i = 0; i < sizeof(probe) / sizeof(probe[0]); i++) {
             int n = 0;
-            search_query(d, probe[i], 0, 0, 0, 0, 0, limit, hits, 64, &n, NULL);
+            search_query_ex(d, probe[i], qo, 0, 0, 0, 0, 0, limit, hits, 64, &n, NULL);
             if (n > 0) hit_cnt++;
             printf("  %-10s %d 条\n", probe[i], n);
         }

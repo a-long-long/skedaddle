@@ -28,9 +28,15 @@
  *   不画省名（自绘前端没配字体时也不至于崩）。
  * ------------------------------------------------------------------------- */
 
-/* 画参照底图：视口内各省会点 + 省名标注。
+/* 画参照底图：世界底图（陆地/国界/城市）→ 省界 → 省会点 + 省名标注。
  * 用灰色（低饱和），保证它是"底"而不是"主体"——有真实路网时绝不该出现，
- * 所以色调故意做"弱参照"，让人看出"这只是个位置示意"。 */
-void paint_reference_map(Raster *rs, const MapView *v, Font *font);
+ * 所以色调故意做"弱参照"，让人看出"这只是个位置示意"。
+ * show_labels=0 时只画几何（世界城市名与省名都不画），跟全局标注开关联动。 */
+void paint_reference_map(Raster *rs, const MapView *v, Font *font, int show_labels);
+
+/* 34 个省级行政区常量表的只读访问（地名标签层复用，不重复维护第二份省名表）。
+ * 返回 0/1；name 指向静态字符串，lat/lon 为省会坐标。 */
+int ref_prov_count(void);
+int ref_prov_get(int i, const char **name, double *lat, double *lon);
 
 #endif

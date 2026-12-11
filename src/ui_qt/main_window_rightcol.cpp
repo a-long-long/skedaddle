@@ -12,6 +12,7 @@
 #include "i18n/i18n.h"
 #include "map/map_view.h"
 #include "ui/window.h"
+#include "utils/plat.h"    /* sk_now_ms：按钮缩放也进入短暂交互态 */
 
 #include <QWidget>
 #include <QVBoxLayout>
@@ -47,13 +48,17 @@ void MainWindow::buildRightCol()
     m_dayBtn = bigbtn(Qt::IconKind::DayNight, trc("昼 / 夜 切换"));
 
     connect(m_zin, &QToolButton::clicked, this, [this]() {
-        mv_zoom_at(&m_a->view, 0.5, m_a->view.w / 2, m_a->view.h / 2);
+        mv_zoom_at(&m_a->view, 1.0, m_a->view.w / 2, m_a->view.h / 2);
         mv_clamp_zoom(&m_a->view, 3.0, 19.0);
+        m_a->interacting = 1;
+        m_a->interact_until_ms = sk_now_ms() + 200;
         m_a->need_redraw = 1;
     });
     connect(m_zout, &QToolButton::clicked, this, [this]() {
-        mv_zoom_at(&m_a->view, -0.5, m_a->view.w / 2, m_a->view.h / 2);
+        mv_zoom_at(&m_a->view, -1.0, m_a->view.w / 2, m_a->view.h / 2);
         mv_clamp_zoom(&m_a->view, 3.0, 19.0);
+        m_a->interacting = 1;
+        m_a->interact_until_ms = sk_now_ms() + 200;
         m_a->need_redraw = 1;
     });
     connect(m_loc, &QToolButton::clicked, this, [this]() { locate(); });

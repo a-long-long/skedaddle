@@ -75,10 +75,10 @@ void label_cache_free(LabelCache *lc);
  * 矢量图标仍由它控制。show_labels 控制"文字标签"是否绘制（受 Qt『设置』菜单 /
  * C 设置面板的 POI 显示 / 地名标注 开关控制）。二者独立，共用一个避让格。
  *
- * zoom<14 时额外分两级画「区域名」：kind<=2 的市/区名用 ×2 大字号 + 白描边，
- * kind==3 的镇名加白描边，其余 POI 小字保持原样。font_size 是基础字号(pt)，
- * 大字号字体由本模块按 pt 缓存、app_shutdown 调 label_admin_font_free() 释放。
- * ★ 只在 zoom<14 生效，z>=14 逐像素保持原行为。 */
+ * 显示层级按比例尺控制：洲/国家/省 → 市 → 县 → 乡 → 村 → 街道/小区 → POI，
+ * 比例尺越细显示级别越多，≤1km 全部显示。font_size 是基础字号(pt)，
+ * 各级字体由本模块按 pt 缓存、app_shutdown 调 label_admin_font_free() 释放。
+ * 字号从大到小；高级别先占避让格，低级别在剩余空隙补位。 */
 void paint_place_labels(Raster *rs, const MapView *v,
                         LabelCache *lc, Font *font, int font_size, PaintStats *st,
                         int show_poi, int show_labels);

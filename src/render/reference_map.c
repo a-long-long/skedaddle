@@ -2,6 +2,7 @@
 
 #include "render/paint.h"   /* paint_marker：画省会圆点；paint_thick_line：画省界 */
 #include "render/reference_boundary_data.h"   /* RB_COORDS / RB_SEGS / RB_PROV（真实省界数据） */
+#include "render/world_basemap.h"             /* 全世界陆地/国界/城市（products/world_basemap.bin） */
 
 /* ---------------------------------------------------------------------------
  * 全国 34 省级行政区的省会/首府坐标表 —— 参照底图的唯一数据源。
@@ -55,9 +56,32 @@ static const RefProv REF_PROVS[] = {
 };
 #define REF_N (sizeof(REF_PROVS) / sizeof(REF_PROVS[0]))
 
-void paint_reference_map(Raster *rs, const MapView *v, Font *font)
+int ref_prov_count(void)
+{
+    return (int)REF_N;
+}
+
+int ref_prov_get(int i, const char **name, double *lat, double *lon)
+{
+    if (i < 0 || (size_t)i >= REF_N) return 0;
+    if (name) *name = REF_PROVS[i].name;
+    if (lat)  *lat  = REF_PROVS[i].lat;
+    if (lon)  *lon  = REF_PROVS[i].lon;
+    return 1;
+}
+
+void paint_reference_map(Raster *rs, const MapView *v, Font *font, int show_labels)
 {
     if (!rs || !v) return;
+
+    /* ---- 世界底图：陆地色块 + 海岸线 + 国界 + 主要城市 ----
+     *
+     * 画在最下面：它是"底"里的"底"。数据来自 products/world_basemap.bin
+     * （Natural Earth 50m，约 560 KB），缺失时这一层静默跳过，省界照常画。
+     *
+     * ★ 这里不做 zoom 门控：底图本身按需裁剪，缩略视图下画的是大洲轮廓，
+     *   放大后画的是眼前那一小块。真正决定"要不要画"的是调用方的 hits==0。 */
+    world_basemap_paint(rs, v, font, show_labels);
 
     MvProj pr;
     mv_proj_begin(v, &pr);
@@ -109,7 +133,7 @@ void paint_reference_map(Raster *rs, const MapView *v, Font *font)
         paint_marker(rs, x, y, 3, 130, 140, 150);
 
         /* 省名标注：画在点的右上方，带黑影提高可读性。 */
-        if (font) {
+        if (font && show_labels) {
             int tx = x + 6, ty = y - 6;
             /* 灰蓝小字，故意弱（参照底图不能跟真实路网抢视觉） */
             font_draw(font, rs, tx, ty, p->name, 110, 120, 130, 1 /* shadow */);

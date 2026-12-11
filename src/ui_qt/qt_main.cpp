@@ -94,7 +94,7 @@ int main(int argc, char **argv)
     int grid = 0;                     /* --grid：开局打开坐标网叠加层 */
     int grid_subdiv = 0;               /* --grid-subdiv：开局开启网格细分刻度线 */
     int ui_test = 0;                  /* --ui-test：跑无头 UI 自检后退出 */
-    const char *dl_test = NULL;       /* --dl-test=<叶子>：无头真实下载自检后退出 */
+    const char *dl_test = NULL;       /* --dl-test=<叶子>：历史入口，现明确失败并指向工作台 */
     const char *proxy = NULL;         /* --proxy=host:port：下载走指定 HTTP 代理 */
     int shot_search = 0;              /* --shot-search：截图前先展开搜索框 */
     int shot_track = 0;               /* --shot-track：截图前先展开轨迹/收藏面板 */

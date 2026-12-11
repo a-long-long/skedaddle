@@ -41,6 +41,31 @@ typedef struct {
                          * 不用把排序公式再抄一遍。 */
 } SearchHit;
 
+/* 可选查询条件：sidecar 索引（products/search_index.db）提供分类与瓦片过滤。
+ * category=NULL/"" 表示不限；have_tile=0 表示不限瓦片。 */
+typedef struct {
+    const char *category;
+    int         have_tile;
+    int         tile_x, tile_y;
+} SearchQueryOpts;
+
+/* sidecar 索引的运行时画像：CLI 的诊断入口、GUI 的能力提示都读它。
+ * attached=0 时其余字段为 0；counts 是表行数，不是查询命中数。 */
+typedef struct {
+    int attached;
+    int tile_z;
+    int schema_version;
+    int feature_count;
+    int tile_count;
+    int address_count;
+    int trigram_count;
+    int category_count;
+    int alias_count;
+    int render_level_count;
+    int routing_profile_count;
+    int routing_asset_count;
+} SearchIndexInfo;
+
 typedef struct SearchDb SearchDb;
 
 /* ---------------------------------------------------------------------------
@@ -91,6 +116,21 @@ void      search_close(SearchDb *d);
  * sqlite < 3.36 无 deserialize——调用方应回落 sidecar）。 */
 SearchDb *search_open_mem(const uint8_t *img, uint32_t img_len);
 
+/* sidecar 索引（products/search_index.db，由 scripts/build_search_index.py 生成）。
+ * search_open() 会在places_auto.db 旁自动挂它；缺失/损坏时静默退回原 bigram 路径。
+ * 显式 path 可覆盖自动路径；path=NULL 关闭当前 sidecar 连接，主库不受影响。
+ * 瓦片层级与 schema 版本从 <path>.meta 读取，缺省分别回落到 14 / 1。 */
+int  search_add_index(SearchDb *d, const char *path);
+void search_set_index_enabled(SearchDb *d, int enabled);
+
+/* 由主库路径推导同目录的 sidecar 路径（SKEDADDLE_SEARCH_INDEX 优先；空串表示
+ * 明确关闭）。.nm 内嵌库没有文件路径时，调用方可传 SKEDADDLE_PLACES 的原路径，
+ * 让内嵌搜索也能挂上同一个 sidecar。 */
+const char *search_index_path_for_db(const char *db_path, char *buf, size_t cap);
+
+/* 读取当前挂着的 sidecar 表画像（渲染/路由清单也在这里暴露给运行时）。 */
+int search_index_info(SearchDb *d, SearchIndexInfo *out);
+
 /* 查询。
  *   q          UTF-8 关键词（空串 → 直接返回 0 条，不报错）
  *   have_center 非 0 时按到 (clat,clon) 的距离排序
@@ -103,6 +143,13 @@ int search_query(SearchDb *d, const char *q,
                  int have_center, double clat, double clon,
                  double max_dist_m, int kind_max, int limit,
                  SearchHit *out, int cap, int *n_out, uint64_t *elapsed_ms);
+
+/* 与 search_query 相同，但允许指定 sidecar 的分类 / 瓦片过滤。
+ * opts=NULL 等价于 search_query。 */
+int search_query_ex(SearchDb *d, const char *q, const SearchQueryOpts *opts,
+                    int have_center, double clat, double clon,
+                    double max_dist_m, int kind_max, int limit,
+                    SearchHit *out, int cap, int *n_out, uint64_t *elapsed_ms);
 
 /* 关键词切 bigram 的可见入口（测试用）：返回 gram 个数，写到 grams[]（每个
    最多 16 字节）。chars 回填关键词的字符数。 */
@@ -120,10 +167,9 @@ int search_normalize_addr(const char *in, char *out, size_t cap);
 /* 逆地理编码（2026-11-12，L2）：在半径 radius_m 内按距离取
  *   「市/省会」→「区县/片区」→「街道名」→「门牌」四级，
  *   用 addr_join 合成「A · B · C · D」写入 out。
- * ★ 只用现成的 place 表（kind 1..4 / 13 / 14），不建新表、不联网、
- *   不改产物 ⇒ 存量 places_auto.db 直接可用。
- * ★ place 表没有经纬度索引，这里先按粗 bbox 过滤再逐条算大圆距离；
- *   一次点击才触发，226k 行全表扫也在几十毫秒级。
+ * ★ 挂了 sidecar 时优先走 tile_feature 瓦片预筛 + address_core 检索核；
+ *   没挂时退回主库 place 表的粗 bbox 扫描（存量库直接可用）。不联网、不改产物。
+ * ★ 一次点击才触发，两种路径都在几十毫秒级。
  * 返回：0 = 合成成功；1 = 半径内没有任何地址要素（out 为空，不是错误）；
  *       -1 = 参数 / 数据库错误。radius_m<=0 时取默认 3000 m。
  * 四级全缺时返回 1；只缺某几级时照常合成（addr_join 跳过空字段）。 */

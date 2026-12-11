@@ -21,6 +21,7 @@
 #include <functional>   /* m_onViaPicked 回调（避开 Qt 信号槽/moc） */
 
 #include "satellite_model.h"   /* SkSatelliteModel：卫星天顶图数据层 */
+#include "ui/scale_bar.h"      /* 比例尺标准档位与横线长度（C/Qt 共用） */
 
 extern "C" {
 #include "ui/window.h"      /* App / app_* / mv_* 全在这里 */
@@ -43,12 +44,12 @@ bool sk_tick_label_pos(int ex, int ey, int w, int h, int lw, int asc,
 bool sk_tick_anchor(int x1, int y1, int x2, int y2, int w, int h,
                     int end, int *ax, int *ay);
 
-/* 比例尺读数（米）：110px 目标长度的 nice 1/2/5 取整 —— 与 drawScaleBar
- * （及 chrome.c draw_scale）同一套换算，两处必须一致。 */
+/* 方里格 nice 步长（米）：与比例尺标准档位同一套 1/2/5 换算，
+ * 保证网格刻度与左下角比例尺读数一致。 */
 double sk_scale_dist(double mpp);
 
-/* 方里格步长（米）：跟随比例尺读数，下限 1 公里 ——
- * 比例尺 1 公里时刻度 1 公里；比例尺 500m/200m/100m/50m 时不再细分，
+/* 方里格步长（米）：跟随 sk_scale_dist 的 nice 读数，下限 1 公里 ——
+ * 比例尺 1 公里时刻度 1 公里；500m/200m/100m/50m 时不再细分，
  * 恒为 1 公里一个方格（不再出现 500m/200m 步长重复标同一公里数）。 */
 double sk_gk_step_from_scale(double mpp);
 

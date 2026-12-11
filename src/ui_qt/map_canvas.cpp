@@ -11,6 +11,7 @@
 
 #include "main_window.h"
 #include "skyplot_draw.h"  /* sk_draw_skyplot：天顶图纯绘制（不依赖 widget） */
+#include "ui/scale_bar.h"  /* 比例尺标准档位与横线长度（C/Qt 共用） */
 #include "utils/datum.h"   /* 坐标系（大地基准）：经纬网/读数按所选基准呈现 */
 #include "utils/units.h"   /* 单位制：比例尺/路线读数的距离文本（公制逐字节不变） */
 #include "utils/plat.h"    /* sk_now_ms：滚轮无 release，交互态到期自动恢复 */
@@ -217,11 +218,8 @@ bool sk_tick_label_pos(int ex, int ey, int w, int h, int lw, int asc,
 
 double sk_scale_dist(double mpp)
 {
-    const double target = 110.0 * mpp;
-    const double step = pow(10.0, floor(log10(target)));
-    const double rem = target / step;
-    const double unit = (rem >= 5.0) ? 5.0 : (rem >= 2.0) ? 2.0 : 1.0;
-    return unit * step;
+    /* 与比例尺读数共用同一套标准档位，避免网格步长与读数各算各的。 */
+    return sk_scale_bar_dist(mpp);
 }
 
 double sk_gk_step_from_scale(double mpp)
@@ -495,8 +493,10 @@ void MapCanvas::drawScaleBar(QPainter &p)
     double mpp = (40075016.686 * cos(m_a->view.lat * M_PI / 180.0)) /
                  (256.0 * pow(2.0, m_a->view.zoom));
     if (mpp <= 0) return;
-    double dist = sk_scale_dist(mpp);   /* 与方里格步长同一换算，保持联动 */
-    int px = (int)(dist / mpp);
+    /* 横线定长（SK_SCALE_BAR_PX）；读数取最接近的标准档位
+     * （50m/100m/200m/500m/1km/…/1000km）。 */
+    double dist = sk_scale_bar_dist(mpp);
+    int px = sk_scale_bar_px(mpp);
     if (px < 8 || px > width() - 40) return;
 
     int x = 12, y = height() - 26;
@@ -504,7 +504,7 @@ void MapCanvas::drawScaleBar(QPainter &p)
     f.setPointSize(9);
     p.setFont(f);
     char buf[32];
-    units_fmt_short(dist, units_get_system(), 1, buf, sizeof(buf));
+    units_fmt_short_int(dist, units_get_system(), 1, buf, sizeof(buf));
 
     p.setPen(QColor(30, 36, 48));
     p.drawLine(x, y, x + px, y);
@@ -812,7 +812,7 @@ void MapCanvas::wheelEvent(QWheelEvent *e)
 #else
     const QPointF p = e->pos();
 #endif
-    mv_zoom_at(&m_a->view, e->angleDelta().y() > 0 ? 0.5 : -0.5,
+    mv_zoom_at(&m_a->view, e->angleDelta().y() > 0 ? 1.0 : -1.0,
                (int)p.x(), (int)p.y());
     mv_clamp_zoom(&m_a->view, kZoomMin, kZoomMax);
     m_a->interacting = 1;

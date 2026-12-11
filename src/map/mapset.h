@@ -176,7 +176,14 @@ typedef struct {
     int       job_done;         /* 有结果待发布 */
     int       job_done_prov;    /* 待发布结果属于哪个省 */
     int       job_ok;           /* 1 成功 / 0 失败 */
-    PbfMap    job_result;       /* 解码产物（malloc 缓冲），发布时移交 src */
+    int       job_kind;         /* 0=空闲 1=PBF 2=.nm 显示层（见 mapset.c） */
+    PbfMap    job_result;       /* PBF 解码产物（malloc 缓冲），发布时移交 src */
+    MapSrc    job_nm;           /* .nm 显示层产物（nodes/edges/np/tiles） */
+    /* .nm 显示层异步化（2026-12-11）：首次交互（滚轮/缩放）后置 1。
+     * 此后视口新进省的 src_load_display 不再在主线程同步解压，而是交给
+     * dmap_worker；地图先出已就绪的省，其余省在后台逐个补齐。
+     * 首帧/离屏审计仍走同步路径（async_display=0），不改变既有基线。 */
+    int       async_display;
 
     /* ---- 内嵌地名库（.nm 第 4 段 address，2026-12-07）----
      * 各省 .nm 的 address 段是一份同 schema 的 sqlite 子库（place/gram/alarm，

@@ -17,6 +17,14 @@
 #define M_PI 3.14159265358979323846
 #endif
 
+/* 后台任务类型：PBF 解码 / .nm 显示层（nodes+edges+names+tiles）解压。
+ * 两者共用 dmap_worker 的单任务槽，避免同一省被两条路径同时写。 */
+enum {
+    DMAP_JOB_NONE = 0,
+    DMAP_JOB_PBF  = 1,
+    DMAP_JOB_NM   = 2
+};
+
 /* 显示层分 tile 的前向声明（定义在 src_close 之后） */
 static int  disp_open(MapSrc *s);
 static void src_free_disp(MapSrc *s);
@@ -813,6 +821,29 @@ fail:
     return -1;
 }
 
+/* 释放一份“尚未挂到 MapSrc 上的” .nm 显示层产物（后台任务用）。
+ * 不能直接 src_close：MapSrc 还带着 nm/name/dir 等身份字段，且这里的
+ * nodes/edges 所有权尚未移交。 */
+static void nm_display_parts_clear(MapSrc *s)
+{
+    if (!s) return;
+    nmbin_close(&s->nodes);
+    nmbin_close(&s->edges);
+    if (s->has_tiles) {
+        nmbin_close(&s->tiles);
+        nmbin_close(&s->edgelist);
+    }
+    name_pool_close(&s->np);
+    memset(&s->nodes, 0, sizeof(s->nodes));
+    memset(&s->edges, 0, sizeof(s->edges));
+    memset(&s->tiles, 0, sizeof(s->tiles));
+    memset(&s->edgelist, 0, sizeof(s->edgelist));
+    memset(&s->np, 0, sizeof(s->np));
+    s->has_tiles = 0;
+    s->display_loaded = 0;
+    s->loaded = 0;
+}
+
 /* 算路附加段（.nm）：restrictions/lanes/rev。显示层必须先就绪——rev 与
  * restrictions 都是可选的，失败不致命；rev 成功才挂到 nm_rev_file。 */
 static int src_load_routing_extra_nm(MapSrc *s)
@@ -1567,6 +1598,7 @@ static int bbox_overlap(const int32_t a[4], const int32_t b[4])
 /* 后台解码线程的"发布 / 派发 / worker"（定义见文件末尾 PBF 显示层节）。 */
 static int  mapset_publish_display(MapSet *ms);
 static void mapset_dispatch_display(MapSet *ms, int prov);
+static void mapset_dispatch_nm_display(MapSet *ms, int prov);
 static void dmap_worker(void *arg);
 
 /* 按方向把视口扩成"后方少、前方多、侧向保底"的轴对齐 bbox。
@@ -1674,6 +1706,10 @@ void mapset_set_view_prefetch(MapSet *ms, const int32_t vb[4],
                               const MapPrefetch *pf)
 {
     if (!ms || ms->n == 0) return;
+    /* 一旦用户开始滚轮/拖动缩放，后续新进省的显示层改走后台线程。
+     * 只置一次，之后即使交互态结束也保持异步，避免“松手后补一帧
+     * 同步解压 8 个省 ⇒ 10 秒白屏”的老问题。 */
+    if (ms->interacting) ms->async_display = 1;
     /* 把后台线程已解完的省挂上显示层。若本帧确实发布了一份结果，就
      * 不在同一帧继续派发下一省：用户可能看完这一省就关窗/拖走，立刻
      * 再启动一份几十 MB 解码只会制造“退出时还在解码”的尾巴。 */
@@ -1693,12 +1729,17 @@ void mapset_set_view_prefetch(MapSet *ms, const int32_t vb[4],
          * “bbox 盖到但视口内没有该省边”的省，别为空白区域解整省 routing。 */
         if (ov && s->has_tiles_probe && !tiles_probe_view_has_data(s, eb)) ov = 0;
         if (ov && !s->display_loaded) {
-            /* P1：交互期新进省不加载。.nm 的显示层仍要解 nodes/edges（disp
-             * polyrefs 的下标空间），一次几百 ms；拖动中同步做就是“卡死”。
-             * 先留空，松手后下一帧再加载。 */
+            /* 新进省的显示层：.nm 要解 nodes/edges（disp polyrefs 的下标空间），
+             * 单省几百 ms~数秒。用户交互过之后交给后台 worker 解压，本帧先
+             * 保留已就绪的省；未交互的首帧/离屏审计仍同步加载，保持基线。 */
             s->unload_pending = 0;
-            if (!ms->interacting && src_load_display(s) == 0)
+            if (ms->async_display && s->nm) {
+                /* .nm 显示层：后台解压（nodes/edges/names/tiles），
+                 * 主线程本帧先画已就绪的省。 */
+                mapset_dispatch_nm_display(ms, i);
+            } else if (!ms->interacting && src_load_display(s) == 0) {
                 s->loaded = 1;
+            }
         } else if (ov) {
             /* 视口回来了：取消上一帧记下的"待卸"（那时欠的是别人的账）。 */
             s->unload_pending = 0;
@@ -1917,17 +1958,46 @@ static int mapset_publish_display(MapSet *ms)
     sk_mutex_lock(ms->dmap_mtx);
     if (!ms->job_done) { sk_mutex_unlock(ms->dmap_mtx); return 0; }
 
-    int      p   = ms->job_done_prov;
-    PbfMap   res = ms->job_result;
+    int      p    = ms->job_done_prov;
+    int      kind = ms->job_kind;
+    PbfMap   res  = ms->job_result;
+    MapSrc   nm;
+    memset(&nm, 0, sizeof(nm));
+    if (kind == DMAP_JOB_NM) nm = ms->job_nm;
     int      ok  = ms->job_ok;
     ms->job_done = 0;
+    ms->job_kind = DMAP_JOB_NONE;
     memset(&ms->job_result, 0, sizeof(PbfMap));   /* 缓冲所有权已交出 */
+    memset(&ms->job_nm, 0, sizeof(ms->job_nm));
     sk_mutex_unlock(ms->dmap_mtx);
 
-    if (p < 0 || p >= ms->n) return 1;
+    if (p < 0 || p >= ms->n) {
+        if (kind == DMAP_JOB_NM) nm_display_parts_clear(&nm);
+        return 1;
+    }
     MapSrc *s = &ms->srcs[p];
     s->dmap_inflight = 0;                          /* 解码结束，解除 pin */
-    if (ok) {
+    if (kind == DMAP_JOB_NM) {
+        if (ok) {
+            /* 产物是 nodes/edges/np/tiles/edgelist 五件套，直接挂到 src。
+             * 显示层拼接缓冲仍由下一次 set_view 的 src_load_disp_tiles 生成。 */
+            nm_display_parts_clear(s);
+            s->nodes       = nm.nodes;
+            s->edges       = nm.edges;
+            s->np          = nm.np;
+            s->tiles       = nm.tiles;
+            s->edgelist    = nm.edgelist;
+            s->has_tiles   = nm.has_tiles;
+            s->display_loaded = 1;
+            s->loaded      = 1;
+            s->dmap_failed = 0;
+            s->dmap_progress = 100;
+            memset(&nm, 0, sizeof(nm));   /* 所有权已移交，不能重复 close */
+        } else {
+            s->dmap_failed = 1;
+            nm_display_parts_clear(&nm);
+        }
+    } else if (ok) {
         s->lines    = res.lines;
         s->areas    = res.areas;
         s->polyrefs = res.polyrefs;
@@ -1977,8 +2047,34 @@ static void mapset_dispatch_display(MapSet *ms, int prov)
         return;
     }
     ms->job_prov = prov;
+    ms->job_kind = DMAP_JOB_PBF;
     s->dmap_inflight = 1;
     s->dmap_progress = 0;       /* 解码开始，进度从 0 爬升 */
+    if (!ms->dmap_worker_started) {
+        sk_thread_spawn(dmap_worker, ms);
+        ms->dmap_worker_started = 1;
+    }
+    sk_mutex_unlock(ms->dmap_mtx);
+}
+
+/* 派发一省 .nm 显示层到后台解压。与 PBF 解码共用单任务槽；
+ * 已就绪/在途/失败则跳过。只在用户交互过（async_display=1）后调用。 */
+static void mapset_dispatch_nm_display(MapSet *ms, int prov)
+{
+    if (prov < 0 || prov >= ms->n) return;
+    if (!ms->dmap_mtx) return;
+    MapSrc *s = &ms->srcs[prov];
+    if (!s->nm || s->display_loaded || s->dmap_inflight || s->dmap_failed) return;
+
+    sk_mutex_lock(ms->dmap_mtx);
+    if (ms->job_prov >= 0 || ms->job_done) {
+        sk_mutex_unlock(ms->dmap_mtx);
+        return;
+    }
+    ms->job_prov = prov;
+    ms->job_kind = DMAP_JOB_NM;
+    s->dmap_inflight = 1;
+    s->dmap_progress = 0;
     if (!ms->dmap_worker_started) {
         sk_thread_spawn(dmap_worker, ms);
         ms->dmap_worker_started = 1;
@@ -2023,13 +2119,26 @@ static void dmap_worker(void *arg)
         sk_mutex_lock(ms->dmap_mtx);
         if (ms->dmap_quit) { sk_mutex_unlock(ms->dmap_mtx); break; }
         int p = ms->job_prov;
+        int kind = ms->job_kind;
         int have = (p >= 0 && !ms->job_done);
         sk_mutex_unlock(ms->dmap_mtx);
         if (!have) continue;
 
         int    ok = 0;
         PbfMap m; memset(&m, 0, sizeof(m));
-        if (p < ms->n && ms->srcs[p].display_loaded) {
+        MapSrc nm; memset(&nm, 0, sizeof(nm));
+        if (kind == DMAP_JOB_NM && p < ms->n) {
+            MapSrc *s = &ms->srcs[p];
+            if (s->nm) {
+                /* 只让 worker 写这份临时 MapSrc；nm/name 是只读身份。
+                 * src_load_display_nm 成功时把 nodes/edges/... 所有权放进来，
+                 * 失败时它已自行 close；成功结果由 publish 移交真实 src。 */
+                nm.nm = s->nm;
+                snprintf(nm.name, sizeof(nm.name), "%s", s->name);
+                ok = (src_load_display_nm(&nm) == 0);
+                if (!ok) nm_display_parts_clear(&nm);
+            }
+        } else if (kind == DMAP_JOB_PBF && p < ms->n && ms->srcs[p].display_loaded) {
             MapSrc *s = &ms->srcs[p];
             char pbf[4096], sk_[512];
             int k = snprintf(sk_, sizeof(sk_), "%s.osm.pbf", s->name);
@@ -2054,11 +2163,14 @@ static void dmap_worker(void *arg)
              *   置 quit ⇒ 解码恰好完成 ⇒ 每次退出漏一省的量。
              *   pbfmap_free 幂等（零值/半成品都安全），无条件调用即可。 */
             pbfmap_free(&m);
+            if (kind == DMAP_JOB_NM) nm_display_parts_clear(&nm);
             ms->job_prov = -1;          /* 任务槽一并归还，别留个悬空的省下标 */
             sk_mutex_unlock(ms->dmap_mtx);
             break;
         }
-        ms->job_result    = m;
+        if (kind == DMAP_JOB_NM) ms->job_nm = nm;
+        else                     ms->job_result = m;
+        ms->job_kind      = kind;
         ms->job_ok        = ok;
         ms->job_done      = 1;
         ms->job_done_prov = p;
@@ -2086,6 +2198,7 @@ int mapset_free(MapSet *ms)
          * 还没轮到 publish（set_view 没再被调用就退出）——这份产物同样没人管。
          * 锁已可安全获取（worker 已 stopped），直接按所有者释放。 */
         pbfmap_free(&ms->job_result);
+        nm_display_parts_clear(&ms->job_nm);
         sk_mutex_destroy(ms->dmap_mtx);
         ms->dmap_mtx = NULL;
     }

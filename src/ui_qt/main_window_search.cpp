@@ -19,6 +19,8 @@
 #include <QListWidgetItem>
 #include <QHBoxLayout>
 #include <QToolButton>
+#include <QLabel>
+#include <QTimer>
 #include <QDateTime>
 #include <QByteArray>
 
@@ -53,9 +55,25 @@ void MainWindow::buildSearchOverlay()
     connect(m_searchBtn, &QToolButton::clicked, this, [this]() { showSearch(); });
     lay->addWidget(m_searchBtn);
 
+    /* --- 逆地理按钮 ---
+     * 搜索/导航之外最常见的“这是哪儿”入口：对当前关注点做一次四级地址合成。
+     * 结果用画布上的浮层显示，不塞进搜索框（否则会触发一次普通搜索）。 */
+    QToolButton *rev = new QToolButton(m_searchOverlay);
+    rev->setText(trc("逆地理"));
+    rev->setToolTip(trc("逆地理编码（视口中心）"));
+    rev->setToolButtonStyle(Qt::ToolButtonTextOnly);
+    rev->setAutoRaise(true);
+    rev->setCursor(Qt::PointingHandCursor);
+    rev->setFixedHeight(IconButton::kSize);
+    rev->setFixedWidth(rev->fontMetrics().horizontalAdvance(trc("逆地理")) + 16);
+    rev->setObjectName(QStringLiteral("reverseButton"));
+    m_revBtn = rev;
+    connect(m_revBtn, &QToolButton::clicked, this, [this]() { reverseAtCenter(); });
+    lay->addWidget(m_revBtn);
+
     /* --- 搜索输入框（默认隐藏，点按钮才显示）--- */
     m_search = new QLineEdit(m_searchOverlay);
-    m_search->setPlaceholderText(trc("搜索地点、道路…"));
+    m_search->setPlaceholderText(trc("搜索地点、道路…（cat:医疗 tile:x,y）"));
     m_search->setClearButtonEnabled(true);
     /* 输入框浮在地图上，宽度按画布比例给：窄屏时也不能挤到画布外 */
     m_search->setFixedWidth(320);
@@ -86,6 +104,23 @@ void MainWindow::buildSearchOverlay()
     connect(m_hits, &QListWidget::itemClicked, this, [this](QListWidgetItem *it) {
         commitHit(it->data(Qt::UserRole).toInt());
     });
+
+    /* 逆地理结果浮层：挂在画布上，不参与布局，避免改变搜索框/右栏几何。 */
+    m_reverseLabel = new QLabel(m_canvas);
+    m_reverseLabel->setObjectName(QStringLiteral("reverseLabel"));
+    m_reverseLabel->setAttribute(Qt::WA_TransparentForMouseEvents);
+    m_reverseLabel->setWordWrap(true);
+    m_reverseLabel->setStyleSheet(QStringLiteral(
+        "QLabel{background:rgba(20,20,20,210);color:white;"
+        "padding:6px 10px;border-radius:4px;}"));
+    m_reverseLabel->hide();
+    m_reverseTimer = new QTimer(this);
+    m_reverseTimer->setSingleShot(true);
+    connect(m_reverseTimer, &QTimer::timeout, this, [this]() {
+        if (m_reverseLabel) m_reverseLabel->hide();
+    });
+
+    updateSearchHint();
 }
 
 /* 点搜索按钮 → 展开输入框并聚焦 */
@@ -93,6 +128,7 @@ void MainWindow::showSearch()
 {
     /* 该浮层被设成 0%（不显示）时不允许再展开 */
     if (m_a->ovl_alpha[OVL_SEARCH] <= 0) return;
+    if (m_reverseLabel) m_reverseLabel->hide();
     m_searchBtn->hide();
     m_search->show();
     m_search->setFocus();
@@ -107,9 +143,11 @@ void MainWindow::hideSearch()
     m_search->hide();
     m_search->clear();          /* clear() 会触发 textChanged → doSearch("") 收结果 */
     m_searchBtn->show();
-    m_searchBtn->setToolTip(m_lastPick.isEmpty()
+    QString tip = m_lastPick.isEmpty()
         ? trc("搜索地点或道路（Ctrl+F）")
-        : trc("搜索地点或道路（Ctrl+F）\n最近选择：") + m_lastPick);
+        : trc("搜索地点或道路（Ctrl+F）\n最近选择：") + m_lastPick;
+    if (!m_indexHint.isEmpty()) tip += QStringLiteral("\n") + m_indexHint;
+    m_searchBtn->setToolTip(tip);
     layoutOverlays();       /* 输入框收起后浮层变窄 → 重新贴位 */
 }
 
@@ -167,4 +205,53 @@ void MainWindow::closeSearch()
 {
     m_hits->clear();
     m_hits->hide();
+}
+
+void MainWindow::updateSearchHint()
+{
+    char hint[256] = {0};
+    int has_index = app_index_hint(m_a, hint, sizeof(hint));
+    m_indexHint = QString::fromUtf8(hint);
+    if (m_search) {
+        QString ph = trc("搜索地点、道路…（cat:医疗 tile:x,y）");
+        if (has_index) ph += trc(" · 索引已挂载");
+        m_search->setPlaceholderText(ph);
+        m_search->setToolTip(m_indexHint);
+    }
+    if (m_searchBtn) {
+        QString tip = m_lastPick.isEmpty()
+            ? trc("搜索地点或道路（Ctrl+F）")
+            : trc("搜索地点或道路（Ctrl+F）\n最近选择：") + m_lastPick;
+        if (!m_indexHint.isEmpty()) tip += QStringLiteral("\n") + m_indexHint;
+        m_searchBtn->setToolTip(tip);
+    }
+}
+
+void MainWindow::reverseAtCenter()
+{
+    int rc = app_reverse_here(m_a);
+    if (rc == 0) {
+        showReverseResult(QString::fromUtf8(m_a->su.reverse));
+    } else if (rc == 1) {
+        showReverseResult(trc("附近没有地址要素"));
+    } else {
+        showReverseResult(trc("逆地理编码不可用（搜索库未就绪）"));
+    }
+}
+
+void MainWindow::showReverseResult(const QString &text)
+{
+    if (!m_reverseLabel) return;
+    m_reverseLabel->setText(text.isEmpty() ? trc("（空地址）") : text);
+    int cw = m_canvas ? m_canvas->width() : 0;
+    if (cw > 0) m_reverseLabel->setMaximumWidth(qMax(160, cw - 20));
+    m_reverseLabel->adjustSize();
+    if (m_searchOverlay) {
+        int x = m_searchOverlay->x();
+        int y = m_searchOverlay->y() + m_searchOverlay->height() + 6;
+        m_reverseLabel->move(x, y);
+    }
+    m_reverseLabel->show();
+    m_reverseLabel->raise();
+    if (m_reverseTimer) m_reverseTimer->start(10000);
 }

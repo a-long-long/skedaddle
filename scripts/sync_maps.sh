@@ -386,8 +386,47 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# 地标下界表 lm.bin（A* 启发式的加料，PLAN.md §50）
+# sidecar 统一索引（空间瓦片 / POI 分类 / 门牌 / 名称 trigram / 渲染与路由清单）
 #
+# 它只读 products/places_auto.db 和已有图集清单，产物是 products/search_index.db。
+# 不塞进 .nm：是否打包由用户决定，这里只保证源数据变化后会自动重建。
+# ---------------------------------------------------------------------------
+IDX_SCRIPT="$ROOT/scripts/build_search_index.py"
+IDX_LOG="$ROOT/products/failed-index.log"
+IDX_ARGS=(--root="$ROOT")
+[ "$FORCE" = 1 ] && IDX_ARGS+=(--force)
+
+if [ "$DRY" = 1 ]; then
+    printf '[DRY ] %-12s 将按 places_auto.db 与图集清单生成 %s\n' \
+        "index" "products/search_index.db"
+elif ! command -v python3 >/dev/null 2>&1; then
+    printf '[WARN ] %-12s 没有 python3，跳过 sidecar 索引\n' "index"
+    n_warn=$((n_warn+1))
+elif python3 "$IDX_SCRIPT" "${IDX_ARGS[@]}" > "$IDX_LOG" 2>&1; then
+    cat "$IDX_LOG"
+    rm -f "$IDX_LOG"
+else
+    printf '[WARN ] %-12s sidecar 索引构建失败，旧索引保持不动\n' "index"
+    tail -5 "$IDX_LOG" | sed 's/^/        /'
+    n_warn=$((n_warn+1))
+fi
+
+# ---------------------------------------------------------------------------
+# 世界底图 world_basemap.bin（Natural Earth 50m，约 560 KB）
+# 由 scripts/gen_world_basemap.py 生成。失败只 WARN，不计 FAIL。
+WM_SCRIPT="$ROOT/scripts/gen_world_basemap.py"
+WM_LOG="$ROOT/products/failed-worldmap.log"
+if [ -f "$WM_SCRIPT" ]; then
+    if python3 "$WM_SCRIPT" --if-stale >"$WM_LOG" 2>&1; then
+        sed 's/^/        /' "$WM_LOG"
+    else
+        printf '[WARN ] %-12s 底图生成失败，无图区将退回纯背景\n' "worldmap"
+        tail -5 "$WM_LOG" | sed 's/^/        /'
+        n_warn=$((n_warn+1))
+    fi
+fi
+# ---------------------------------------------------------------------------
+# 地标下界表 lm.bin（PLAN.md §50）
 # 它是**可选**的：没有它程序退回纯直线启发式，照常算路、只是慢（长路线的展开数
 # 多一个数量级）。所以它失败时只警告、不计入 n_fail —— 但必须说出来，否则表现是
 # "新检出算路很慢"这种极难归因的问题。

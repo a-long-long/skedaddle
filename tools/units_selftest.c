@@ -89,6 +89,13 @@ static void check_explicit(void)
     units_fmt_short(500,  UNITS_METRIC,   0, b, sizeof(b)); eq("short 500m en",  b, "500 m");
     units_fmt_short(1609.344, UNITS_IMPERIAL, 0, b, sizeof(b)); eq("short 1mi en", b, "1.0 mi");
     units_fmt_short(100,  UNITS_IMPERIAL, 1, b, sizeof(b)); eq("short 100m zh",  b, "328 英尺");
+
+    /* 比例尺读数必须是整数（不能出现 1.1 公里 / 2.5 公里）。 */
+    units_fmt_short_int(1100, UNITS_METRIC, 1, b, sizeof(b)); eq("scale 1.1km zh", b, "1 公里");
+    units_fmt_short_int(1900, UNITS_METRIC, 1, b, sizeof(b)); eq("scale 1.9km zh", b, "2 公里");
+    units_fmt_short_int(550,  UNITS_METRIC, 1, b, sizeof(b)); eq("scale 550m zh",  b, "550 米");
+    units_fmt_short_int(1609.344, UNITS_IMPERIAL, 0, b, sizeof(b)); eq("scale 1mi en", b, "1 mi");
+    units_fmt_short_int(100,  UNITS_IMPERIAL, 1, b, sizeof(b)); eq("scale 100m zh", b, "328 英尺");
 }
 
 int main(int argc, char **argv)

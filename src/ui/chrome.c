@@ -11,6 +11,8 @@
 #include "map/coverage.h"
 #include "settings/settings.h"
 #include "i18n/i18n.h"
+#include "ui/scale_bar.h"
+#include "utils/units.h"
 
 /* ===================== 前向声明 ===================== */
 static int  settings_hit(App *a, int x, int y);
@@ -421,15 +423,11 @@ static void draw_scale(Raster *rs, App *a, const CLay *L)
        scale = 256 * 2^zoom 像素/世界；世界赤道周长 ≈ 40075016.686 m。 */
     double mpp = (40075016.686 * cos(a->view.lat * M_PI / 180.0)) /
                  (256.0 * pow(2.0, a->view.zoom));
-    /* 取一个漂亮的整距离，使标尺约 110 px。任意数量级都成立：
-       先定 10 的幂，再在 1/2/5 里挑一个不超过目标的倍数。 */
-    double target = 110.0 * mpp;          /* 约 110px 对应的米数 */
-    if (target <= 0) return;
-    double step = pow(10.0, floor(log10(target)));
-    double rem = target / step;
-    double unit = (rem >= 5.0) ? 5.0 : (rem >= 2.0) ? 2.0 : 1.0;
-    double dist = unit * step;            /* 最终标尺长度（米） */
-    int px = (int)(dist / mpp);
+    if (mpp <= 0) return;
+    /* 产品口径（2026-12-11）：横线定长；读数只取标准档位（50m/100m/
+     * 200m/500m/1km/2km/5km/10km/20km/50km/100km/200km/500km/1000km）。 */
+    double dist = sk_scale_bar_dist(mpp);
+    int px = sk_scale_bar_px(mpp);
     if (px < 8 || px > L->w - 40) return;
     int x = L->scale.x, y = L->scale.y;
     /* 标尺：一条底线 + 两端竖线 */
@@ -438,8 +436,7 @@ static void draw_scale(Raster *rs, App *a, const CLay *L)
     rline(rs, x + px, y + 6, x + px, y + 18, 30, 36, 48);
     if (a->font) {
         char buf[32];
-        if (dist >= 1000.0) snprintf(buf, sizeof(buf), "%.1f 公里", dist/1000.0);
-        else                snprintf(buf, sizeof(buf), "%.0f 米", dist);
+        units_fmt_short_int(dist, units_get_system(), 1, buf, sizeof(buf));
         rtext(a->font, rs, x, y - 2, buf, 30, 36, 48, 0);
     }
 }
@@ -706,12 +703,12 @@ void chrome_act(App *a, int id, int x, int y)
         app_search_open(a);
         break;
     case CH_ZOOM_IN:
-        mv_zoom_at(&a->view, 0.5, a->view.w/2, a->view.h/2);
+        mv_zoom_at(&a->view, 1.0, a->view.w/2, a->view.h/2);
         mv_clamp_zoom(&a->view, 3.0, 19.0);
         a->need_redraw = 1;
         break;
     case CH_ZOOM_OUT:
-        mv_zoom_at(&a->view, -0.5, a->view.w/2, a->view.h/2);
+        mv_zoom_at(&a->view, -1.0, a->view.w/2, a->view.h/2);
         mv_clamp_zoom(&a->view, 3.0, 19.0);
         a->need_redraw = 1;
         break;

@@ -112,6 +112,24 @@ void units_fmt_short(double meters, int system, int chinese, char *buf, size_t n
         snprintf(buf, n, chinese ? "%.0f 英尺" : "%.0f ft", meters * UNITS_FT_PER_M);
 }
 
+void units_fmt_short_int(double meters, int system, int chinese, char *buf, size_t n)
+{
+    if (!buf || n == 0) return;
+    if (system != UNITS_IMPERIAL) {
+        /* 比例尺读数只给整数：避免 1100 m 显示成 "1.1 公里"。
+         * 大单位按四舍五入到整公里，小单位本来就是整米。 */
+        if (meters >= 1000.0) snprintf(buf, n, chinese ? "%.0f 公里" : "%.0f km",
+                                       meters / 1000.0);
+        else                  snprintf(buf, n, chinese ? "%.0f 米"   : "%.0f m", meters);
+        return;
+    }
+    double a = meters < 0.0 ? -meters : meters;
+    if (a >= UNITS_M_PER_MI)
+        snprintf(buf, n, chinese ? "%.0f 英里" : "%.0f mi", meters / UNITS_M_PER_MI);
+    else
+        snprintf(buf, n, chinese ? "%.0f 英尺" : "%.0f ft", meters * UNITS_FT_PER_M);
+}
+
 double units_big_parts(double meters, int system, const char **unit)
 {
     if (system == UNITS_IMPERIAL) {

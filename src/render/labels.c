@@ -1,5 +1,6 @@
 #include "render/labels.h"
 #include "render/band.h"
+#include "render/reference_map.h"
 #include "render/zoom_policy.h"
 #include "search/search.h"
 #include "utils/sqlite_mem.h"
@@ -14,26 +15,52 @@ static int halo_enabled(void);   /* 定义见下；字形压实与描边共用�
 /* ------------------------------------------------------------------ */
 /* 行政区名（区域名）分级显示 —— 低 zoom 专用                           */
 /* ------------------------------------------------------------------ */
-/* 为什么单独开一份 Font：字号是 Font 创建时定的，没有"临时放大"接口；且必须
- * 走 font_open_default()（多面候选链 + CJK 回退），单文件 font_open 画中文会
- * 变方框。按 pt 缓存跨帧复用，app_shutdown 调 label_admin_font_free() 释放。 */
-static Font *g_admin_font;
-static int   g_admin_pt;
+/* 字号是 Font 创建时定的，没有"临时放大"接口；且必须走
+ * font_open_default()（多面候选链 + CJK 回退），单文件 font_open 画中文会
+ * 变方框。按等级缓存多份 Font 跨帧复用，app_shutdown 调
+ * label_admin_font_free() 释放。 */
+enum {
+    LABEL_RANK_MIN = 1,       /* 洲 */
+    LABEL_RANK_MAX = 9        /* POI / 门牌 / 其他地物 */
+};
 
-static Font *admin_font(int pt)
+static Font *g_rank_font[LABEL_RANK_MAX + 1];
+static int   g_rank_pt[LABEL_RANK_MAX + 1];
+
+/* 级别越高字越大：洲 → 国家 → 省 → 市 → 县 → 乡 → 村 → 街道/小区 → POI。 */
+static int label_pt_for_rank(int rank, int base_pt)
 {
-    if (g_admin_font && g_admin_pt == pt) return g_admin_font;
-    font_close(g_admin_font);
-    g_admin_font = font_open_default(pt);
-    g_admin_pt = pt;
-    return g_admin_font;
+    static const int pct[LABEL_RANK_MAX + 1] = {
+        0, 220, 200, 175, 155, 135, 120, 110, 100, 90
+    };
+    if (rank < LABEL_RANK_MIN) rank = LABEL_RANK_MIN;
+    if (rank > LABEL_RANK_MAX) rank = LABEL_RANK_MAX;
+    if (base_pt <= 0) base_pt = 14;
+    int pt = (base_pt * pct[rank] + 50) / 100;
+    if (pt < 10) pt = 10;
+    if (pt > 48) pt = 48;
+    return pt;
+}
+
+static Font *label_font_for_rank(int rank, int base_pt)
+{
+    if (rank < LABEL_RANK_MIN) rank = LABEL_RANK_MIN;
+    if (rank > LABEL_RANK_MAX) rank = LABEL_RANK_MAX;
+    int pt = label_pt_for_rank(rank, base_pt);
+    if (g_rank_font[rank] && g_rank_pt[rank] == pt) return g_rank_font[rank];
+    font_close(g_rank_font[rank]);
+    g_rank_font[rank] = font_open_default(pt);
+    g_rank_pt[rank] = pt;
+    return g_rank_font[rank];
 }
 
 void label_admin_font_free(void)
 {
-    font_close(g_admin_font);
-    g_admin_font = NULL;
-    g_admin_pt = 0;
+    for (int i = 0; i <= LABEL_RANK_MAX; i++) {
+        font_close(g_rank_font[i]);
+        g_rank_font[i] = NULL;
+        g_rank_pt[i] = 0;
+    }
 }
 
 
@@ -209,24 +236,88 @@ int label_nearest_admin(LabelCache *lc, double lat, double lon,
     return n;
 }
 
-/* zoom → 地名等级上限。kind 语义按抽取约定：数值小 = 行政级别高。
- * 2026-10-24 调整：把 POI（kind 11）的可见起点从 z15 下探到 z13，
- * 让"POI 显示"在城区尺度就能看到（此前只在 z15 才画到，基本看不见）。 */
-static int kind_max_for_zoom(double zoom)
+/* ------------------------------------------------------------------ */
+/* 地名层级：洲 → 国家 → 省 → 市 → 县 → 乡 → 村 → 街道/小区 → POI       */
+/* ------------------------------------------------------------------ */
+/* kind 只到"市/县/镇"这一级，且县与县级市都落在 kind 2（安平县/沧州市），
+ * 镇与街道都落在 kind 3（安陵镇/时庄街道）——所以等级不能只看 kind，
+ * 必须结合名称后缀。这里只做轻量后缀判断，不引入新的数据列：
+ *   kind 1       → 3 省/直辖市（省会、直辖市城区）
+ *   kind 2 + 市  → 4 市
+ *   kind 2 + 县/区/旗 → 5 县
+ *   kind 3 + 镇/乡 → 6 乡
+ *   kind 6/7     → 7 村/屯
+ *   kind 3/4/9   → 8 街道/小区/城市片区
+ *   其余         → 9 POI/自然地物/其他地物/门牌
+ * 洲(1)/国家(2) 当前地名库没有点数据，由下方固定底图标签补足。 */
+static int name_ends_with(const char *s, const char *suffix)
 {
-    if (zoom < 6)  return 1;
-    if (zoom < 8)  return 2;
-    if (zoom < 10) return 3;
-    if (zoom < 11) return 4;
-    if (zoom < 12) return 6;
-    if (zoom < 13) return 9;
-    if (zoom < 14) return 11;     /* POI(kind 11) 自 z13 起可见 */
-    if (zoom < 17) return 12;
-    return 14;                    /* 门牌(kind 14) 自 z17（50 米档）起可见：
-                                     2026-11-26 前它"只进搜索永不画"，现随
-                                     「信息全显示」放开——z17 视口只有几十米宽，
-                                     门牌密度不至于淹没画面；weight 最低(8)，
-                                     Top-N 竞争不过 POI，只在高倍下补空隙。 */
+    size_t n = strlen(s), m = strlen(suffix);
+    return n >= m && memcmp(s + n - m, suffix, m) == 0;
+}
+
+static int label_rank_of(int kind, const char *name)
+{
+    if (kind == 1) return 3;
+    if (kind == 2) {
+        if (name && (name_ends_with(name, "\xe5\x8e\xbf") ||   /* 县 */
+                     name_ends_with(name, "\xe5\x8c\xba") ||   /* 区 */
+                     name_ends_with(name, "\xe6\x97\x97")))     /* 旗 */
+            return 5;
+        return 4;
+    }
+    if (kind == 3) {
+        if (name && name_ends_with(name, "\xe8\xa1\x97\xe9\x81\x93")) /* 街道 */
+            return 8;
+        return 6;
+    }
+    if (kind == 4 || kind == 9) return 8;
+    if (kind == 6 || kind == 7) return 7;
+    return 9;
+}
+
+/* 110px 比例尺横线对应的实际距离（米），与 ui/scale_bar.h 同一套 1/2/5
+ * 档位。render 不能反向 include ui，所以这里保留一份纯数学换算；阈值只认
+ * 档位值（50m/100m/…/1000km），不硬编码 zoom，避免纬度变化时漂档。 */
+static double label_scale_bar_m(const MapView *v)
+{
+    double mpp = (40075016.686 * cos(v->lat * 3.14159265358979 / 180.0)) /
+                 (256.0 * pow(2.0, v->zoom));
+    if (!(mpp > 0.0)) return 0.0;
+    double target = 110.0 * mpp;
+    if (target <= 50.0) return 50.0;
+    if (target >= 1000000.0) return 1000000.0;
+    double step = pow(10.0, floor(log10(target)));
+    double rem = target / step;
+    double mult = (rem < 1.5) ? 1.0 : (rem < 3.5) ? 2.0 : (rem < 7.5) ? 5.0 : 10.0;
+    return mult * step;
+}
+
+/* 比例尺越细，允许显示的地名级别越多；≤1km 全部显示（门牌/POI 也放行）。 */
+static int label_rank_max_for_view(const MapView *v)
+{
+    double s = label_scale_bar_m(v);
+    if (s >= 1000000.0) return 1;   /* 洲（1000km） */
+    if (s >= 500000.0)  return 2;   /* 国家（500km） */
+    if (s >= 100000.0)  return 3;   /* 省（200km / 100km） */
+    if (s >= 50000.0)   return 4;   /* 市（50km） */
+    if (s >= 20000.0)   return 5;   /* 县（20km） */
+    if (s >= 10000.0)   return 6;   /* 乡（10km） */
+    if (s >= 5000.0)    return 7;   /* 村（5km） */
+    if (s > 1000.0)     return 8;   /* 街道/小区（2km） */
+    return 9;                       /* ≤1km：全部显示 */
+}
+
+/* 供 SQL 预筛：等级上限 → 可放行的最大 kind。等级 4/5 都只需 kind<=2
+ * （市与县/区同在 kind 2），其余逐级放开。 */
+static int label_kind_max_for_rank(int rank)
+{
+    if (rank <= 3) return 1;
+    if (rank <= 5) return 2;
+    if (rank == 6) return 3;
+    if (rank == 7) return 7;
+    if (rank == 8) return 9;
+    return 14;
 }
 
 /* 视口变化超过 20% 才重查 SQL；否则平移只重投影。
@@ -265,7 +356,7 @@ static int refresh_items(LabelCache *lc, const MapView *v, int show_poi,
 {
     double bb[4];
     mv_visible_bbox(v, bb);
-    int kind_max = kind_max_for_zoom(v->zoom);
+    int kind_max = label_kind_max_for_rank(label_rank_max_for_view(v));
 
     lc->loaded = 1;
     lc->cached_kindmax = kind_max;
@@ -692,6 +783,73 @@ static void label_flush(Raster *rs)
     band_run(&bv, label_task, &j);
 }
 
+/* 顶级区域名（洲/国家/省）。洲与国家在地名库里没有点数据，但产品口径要求
+ * 低比例尺仍能看到层级；这里用固定地理中心补两条底图标签，省名复用
+ * reference_map.c 的 34 省常量表，避免再维护第二份省名。
+ * ★ 只在没有更细数据竞争时画（省名 >=50km、国家 >=200km、洲 >=1000km），
+ *   放大后自动让位给市/县/乡/村/街道。 */
+typedef struct {
+    const char *name;
+    double lat, lon;
+    int    rank;
+} FixedRegionLabel;
+
+static const FixedRegionLabel kFixedRegionLabels[] = {
+    { "亚洲", 34.0,  90.0, 1 },
+    { "中国", 35.0, 104.0, 2 },
+};
+
+static int push_major_label(const MapView *v, const char *name,
+                            double lat, double lon, int rank, int base_pt,
+                            int *drawn)
+{
+    Font *lf = label_font_for_rank(rank, base_pt);
+    if (!lf || !name || !*name) return 0;
+
+    int x, y;
+    mv_project(v, lat, lon, &x, &y);
+    if (x < 0 || y < 0 || x >= v->w || y >= v->h) return 0;
+
+    int up = 0, dn = 0;
+    font_vbox(lf, &up, &dn);
+    int ch = font_text_w(lf, "\xe4\xb8\xad");
+    if (ch <= 0) ch = label_pt_for_rank(rank, base_pt);
+
+    int tw = font_text_w(lf, name);
+    int ax = x - tw / 2, ay = y - ch / 2;
+    if (ax + tw >= v->w - 1) ax = v->w - tw - 2;
+    if (ax < 1) ax = 1;
+    if (ay + ch >= v->h - 1) ay = v->h - ch - 2;
+    if (ay < 1) ay = 1;
+
+    int gx0 = ax / g_grid_w, gx1 = (ax + tw) / g_grid_w;
+    int gy0 = ay / g_grid_h, gy1 = (ay + ch) / g_grid_h;
+    if (gx0 < 0) gx0 = 0;
+    if (gy0 < 0) gy0 = 0;
+    if (gx1 >= GRID_COLS) gx1 = GRID_COLS - 1;
+    if (gy1 >= GRID_ROWS) gy1 = GRID_ROWS - 1;
+    for (int yy = gy0; yy <= gy1; yy++)
+        for (int xx = gx0; xx <= gx1; xx++)
+            if (g_grid[yy * GRID_COLS + xx]) return 0;
+
+    for (int yy = gy0; yy <= gy1; yy++)
+        for (int xx = gx0; xx <= gx1; xx++)
+            g_grid[yy * GRID_COLS + xx] = 1;
+
+    uint8_t r = (rank <= 2) ? 22 : 30;
+    uint8_t g = (rank <= 2) ? 32 : 44;
+    uint8_t b = (rank <= 2) ? 60 : 76;
+    if (lcmd_push(LCMD_HALO, lf, name, ax, ay,
+                  ay - up - 3, ay + dn + 3, r, g, b, 0, 0, 0) != 0)
+        return -1;
+    int dy = ay + ch + 3;
+    if (lcmd_push(LCMD_DOT, NULL, NULL, x, dy,
+                  dy - 2, dy + 2, r, g, b, 0, 0, 0) != 0)
+        return -1;
+    (*drawn)++;
+    return 1;
+}
+
 void paint_place_labels(Raster *rs, const MapView *v,
                         LabelCache *lc, Font *font, int font_size, PaintStats *st,
                         int show_poi, int show_labels)
@@ -699,7 +857,8 @@ void paint_place_labels(Raster *rs, const MapView *v,
     if (!lc || !font) return;
     double bb[4];
     mv_visible_bbox(v, bb);
-    int kind_max = kind_max_for_zoom(v->zoom);
+    int rank_max = label_rank_max_for_view(v);
+    int kind_max = label_kind_max_for_rank(rank_max);
     ZoomPolicy zp;
     zoom_policy_for(v->zoom, &zp);
 
@@ -724,41 +883,56 @@ void paint_place_labels(Raster *rs, const MapView *v,
      * 的懒初始化（竞态随之消失），LCMD_POI 的 R 字段只读。 */
     int poi_R = poi_radius_for_zoom(v->zoom, &zp);
 
-    /* ★ 1/2/5/10 公里等中低 zoom 才有「区域名」层：市/区名用大字、镇名加白描边，
-     *   与 POI 小字拉开视觉层级。旧实现把 kind 1~2 的行政区名和村名/POI 画成
-     *   一样大的小字 + 橙色圆圈，在 5/10 公里档根本认不出哪一个是区域名。
-     *   z>=14 不做分级显示（无大字层），但文字同样走白描边。 */
-    int  admin_on = (v->zoom < 14.0 && show_labels);
     int  halo_on  = halo_enabled();   /* 清晰度逻辑与分级显示解耦 */
-    /* 文字垂直包围盒（y=基线，字形向上伸约 ascent）：分带归属用 */
-    int up_s = 0, dn_s = 0, up_b = 0, dn_b = 0;
-    font_vbox(font, &up_s, &dn_s);
-    Font *big = admin_on ? admin_font(font_size > 0 ? font_size * 2 : 28) : NULL;
-    if (big) font_vbox(big, &up_b, &dn_b);
-    int  big_ch = big ? font_text_w(big, "\xe4\xb8\xad") : 0;   /* "中" ≈ 字高 */
-    if (big_ch <= 0) big_ch = 26;
-
     int drawn = 0, icons = 0;
-    /* 贴边标签：锚点在视口内、字形却有一半在画布外，被裁成「半截字」，
-     * 看着就像糊字。中低 zoom 把绘制原点钳进画布，保证整字可见；
-     * SKEDADDLE_LABEL_HALO=0 时不钳制，供负向对照。 */
-    int small_ch = font ? font_text_w(font, "\xe4\xb8\xad") : 14;
-    if (small_ch <= 0) small_ch = 14;
+
+    /* 顶级区域名先画：占格优先级最高（洲/国家/省 → 市/县/乡/村…）。
+     * 省名只在 >=50km 档出现；国家/洲分别 >=200km / >=1000km。 */
+    if (show_labels) {
+        double scale_m = label_scale_bar_m(v);
+        for (size_t i = 0; i < sizeof(kFixedRegionLabels) / sizeof(kFixedRegionLabels[0]); i++) {
+            const FixedRegionLabel *r = &kFixedRegionLabels[i];
+            if (r->rank > rank_max) continue;
+            if (push_major_label(v, r->name, r->lat, r->lon, r->rank,
+                                 font_size, &drawn) < 0)
+                goto oom;
+        }
+        if (rank_max >= 3 && scale_m >= 50000.0) {
+            int np = ref_prov_count();
+            for (int i = 0; i < np; i++) {
+                const char *name = NULL;
+                double lat = 0, lon = 0;
+                if (!ref_prov_get(i, &name, &lat, &lon)) continue;
+                if (push_major_label(v, name, lat, lon, 3, font_size, &drawn) < 0)
+                    goto oom;
+            }
+        }
+    }
+
     for (int i = 0; i < lc->n_items; i++) {
         LabelItem *it = &lc->items[i];
         /* POI 总开关：kind 11（设施）的图标与名称都不画、不占避让格。
          * SQL 已排除，这里兜底防任何残留缓存路径。 */
         if (!show_poi && it->kind == 11) continue;
+        int rank = label_rank_of(it->kind, it->name);
+        if (rank > rank_max) continue;   /* 比例尺不够细，这一级先不画 */
+        Font *lf = label_font_for_rank(rank, font_size);
+        if (!lf) continue;
+        int lf_up = 0, lf_dn = 0;
+        font_vbox(lf, &lf_up, &lf_dn);
+        int lf_ch = font_text_w(lf, "\xe4\xb8\xad");
+        if (lf_ch <= 0) lf_ch = label_pt_for_rank(rank, font_size);
+
         int x, y;
         mv_project(v, it->lat, it->lon, &x, &y);
         if (x < 0 || y < 0 || x >= v->w || y >= v->h) continue;
 
         int tx = x + 10, ty = y - 8;
         if (halo_on) {
-            int tw = font_text_w(font, it->name);
+            int tw = font_text_w(lf, it->name);
             if (tx + tw >= v->w - 1) tx = v->w - tw - 2;
             if (tx < 1) tx = 1;
-            if (ty + small_ch >= v->h - 1) ty = v->h - small_ch - 2;
+            if (ty + lf_ch >= v->h - 1) ty = v->h - lf_ch - 2;
             if (ty < 1) ty = 1;
         }
 
@@ -766,21 +940,19 @@ void paint_place_labels(Raster *rs, const MapView *v,
         if (gx >= GRID_COLS || gy >= GRID_ROWS) continue;
         if (g_grid[gy * GRID_COLS + gx]) continue;
 
-        /* 区名大字：按实际包围盒占格（通常 2x1~2x2），并先检查整块是否已被占，
-         * 否则相邻区名的大字会互相压字（10 公里档实测「石景山区/北京市」重叠）。
-         * 固定占 3x3 又会平白挤掉十几个小地名，加剧「地名变少」的观感。
-         * SQL 已按 weight DESC 排序，区名(w=240~340)必然先到先得。 */
+        /* 高等级区域名（省/市/县）用居中的大字：按实际包围盒占格，避免相邻
+         * 区名互相压字。等级 4 及以上的固定区域名已在上方优先占格。 */
         int is_admin = 0, ax0 = 0, ay0 = 0, atw = 0;
         int agx0 = 0, agx1 = 0, agy0 = 0, agy1 = 0;
-        if (admin_on && big && it->kind <= 2) {
-            atw = font_text_w(big, it->name);
-            ax0 = x - atw / 2; ay0 = y - big_ch / 2;
+        if (show_labels && rank <= 4) {
+            atw = font_text_w(lf, it->name);
+            ax0 = x - atw / 2; ay0 = y - lf_ch / 2;
             if (ax0 + atw >= v->w - 1) ax0 = v->w - atw - 2;
             if (ax0 < 1) ax0 = 1;
-            if (ay0 + big_ch >= v->h - 1) ay0 = v->h - big_ch - 2;
+            if (ay0 + lf_ch >= v->h - 1) ay0 = v->h - lf_ch - 2;
             if (ay0 < 1) ay0 = 1;
             agx0 = ax0 / g_grid_w; agx1 = (ax0 + atw) / g_grid_w;
-            agy0 = ay0 / g_grid_h; agy1 = (ay0 + big_ch) / g_grid_h;
+            agy0 = ay0 / g_grid_h; agy1 = (ay0 + lf_ch) / g_grid_h;
             if (agx0 < 0) agx0 = 0;
             if (agy0 < 0) agy0 = 0;
             if (agx1 >= GRID_COLS) agx1 = GRID_COLS - 1;
@@ -795,13 +967,13 @@ void paint_place_labels(Raster *rs, const MapView *v,
             for (int yy = agy0; yy <= agy1; yy++)
                 for (int xx = agx0; xx <= agx1; xx++)
                     g_grid[yy * GRID_COLS + xx] = 1;
-            if (lcmd_push(LCMD_HALO, big, it->name, ax0, ay0,
-                          ay0 - up_b - 3, ay0 + dn_b + 3,
+            if (lcmd_push(LCMD_HALO, lf, it->name, ax0, ay0,
+                          ay0 - lf_up - 3, ay0 + lf_dn + 3,
                           30, 44, 76, 0, 0, 0) != 0)
                 goto oom;
             /* 小小定位点取代 POI 圆圈：区名代表"一片地方"而非一个设施 */
             {
-                int dy = ay0 + big_ch + 3;
+                int dy = ay0 + lf_ch + 3;
                 if (lcmd_push(LCMD_DOT, NULL, NULL, x, dy,
                               dy - 2, dy + 2, 30, 44, 76, 0, 0, 0) != 0)
                     goto oom;
@@ -812,30 +984,14 @@ void paint_place_labels(Raster *rs, const MapView *v,
         /* 大字放不下：退回普通小地名标注，地名数量不缩水 */
 
         g_grid[gy * GRID_COLS + gx] = 1;
-        if (admin_on && it->kind == 3) {
-            /* 镇名：普通字号 + 白描边深色字，形成第二级层次 */
-            if (lcmd_push(LCMD_HALO, font, it->name, tx, ty,
-                          ty - up_s - 3, ty + dn_s + 3,
-                          38, 42, 54, 0, 0, 0) != 0)
-                goto oom;
-            drawn++;
-            if (show_poi) {
-                if (lcmd_push(LCMD_POI, NULL, NULL, x, y,
-                              y - 13, y + 13, 0, 0, 0, it->kind, it->sub,
-                              poi_R) != 0)
-                    goto oom;
-                icons++;
-            }
-            continue;
-        }
 
         /* 门牌（kind 14）：不画图标、灰色小字——它是"地址"不是"设施"，
          * 配一个蓝圆反而误导。也不走 admin 大字层。 */
         if (it->kind == 14) {
             /* 上方 785 行已对本格占格，这里只管文字 */
             if (show_labels) {
-                if (lcmd_push(halo_on ? LCMD_HALO : LCMD_SHADOW, font, it->name,
-                              tx, ty, ty - up_s - 3, ty + dn_s + 3,
+                if (lcmd_push(halo_on ? LCMD_HALO : LCMD_SHADOW, lf, it->name,
+                              tx, ty, ty - lf_up - 3, ty + lf_dn + 3,
                               118, 122, 130, 0, 0, 0) != 0)
                     goto oom;
                 drawn++;
@@ -855,9 +1011,12 @@ void paint_place_labels(Raster *rs, const MapView *v,
             /* 全比例尺统一白描边：1px 黑影会把小字糊成一团，500 米 /
              * 200 米档同样如此。SKEDADDLE_LABEL_HALO=0 恢复旧黑影路径，
              * 配合 SKEDADDLE_FONT_SHARP=1.0 做逐字节负向对照。 */
-            if (lcmd_push(halo_on ? LCMD_HALO : LCMD_SHADOW, font, it->name,
-                          tx, ty, ty - up_s - 3, ty + dn_s + 3,
-                          46, 48, 56, 0, 0, 0) != 0)
+            uint8_t lr = (rank <= 6) ? 38 : 46;
+            uint8_t lg = (rank <= 6) ? 42 : 48;
+            uint8_t lb = (rank <= 6) ? 54 : 56;
+            if (lcmd_push(halo_on ? LCMD_HALO : LCMD_SHADOW, lf, it->name,
+                          tx, ty, ty - lf_up - 3, ty + lf_dn + 3,
+                          lr, lg, lb, 0, 0, 0) != 0)
                 goto oom;
             drawn++;
         }

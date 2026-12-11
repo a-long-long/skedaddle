@@ -24,10 +24,19 @@
 #define CAND_MAX    3000      /* 候选上限：再多也进不了 top-K，别白算 */
 #define LIMIT_DEF   20
 #define LIMIT_MAX   64
+#define TILE_Z_SIDECAR 14     /* 只有当 .meta 缺失时才回落到这个默认值 */
+#define INDEX_VERSION_SIDECAR 1
 
 struct SearchDb {
     sqlite3      *db;
     sqlite3_stmt *st_one;     /* SELECT ... FROM place WHERE id=? */
+    /* sidecar 统一索引（products/search_index.db，可选）：name_trigram /
+       feature_category / tile_feature / address_core。缺失时退化为原 bigram。 */
+    sqlite3      *idx_db;
+    sqlite3_stmt *idx_one;    /* SELECT ... FROM feature WHERE id=? */
+    int           idx_enabled;
+    int           idx_tile_z;      /* 来自 <sidecar>.meta，默认 TILE_Z_SIDECAR */
+    int           idx_schema_version;
     /* 运行期外部 POI 补充索引（见 search.h）。NULL/0 ⇒ 走纯 DB 路径，
        查询结果与接入外部 POI 之前逐条一致。 */
     SearchExtPoi *ext;
@@ -144,6 +153,39 @@ int search_bigrams(const char *q, char grams[][GRAM_BYTES], int max_grams,
     return ng;
 }
 
+/* sidecar 的 name_trigram 以 UTF-8 字符为单位切 3 字窗口（与 Python 建库端
+   ngrams(s,3) 同口径）。只用于召回，仍由 cand_push 做子串复核。 */
+static int search_trigrams(const char *q, char out[][GRAM_BYTES], int max,
+                           int *chars)
+{
+    if (!q) { if (chars) *chars = 0; return 0; }
+    const char *end = q + strlen(q);
+    const char *st[MAX_GRAMS + 4];
+    int nc = 0;
+    for (const char *p = q; p < end && nc < MAX_GRAMS + 4;) {
+        st[nc++] = p;
+        p = u8_next(p, end);
+    }
+    if (chars) *chars = nc;
+
+    int ng = 0;
+    for (int i = 0; i + 2 < nc && ng < max; i++) {
+        const char *s = st[i];
+        const char *e = (i + 3 < nc) ? st[i + 3] : end;
+        size_t len = (size_t)(e - s);
+        if (len == 0) continue;
+        if (len > GRAM_BYTES - 1) len = GRAM_BYTES - 1;
+        int dup = 0;
+        for (int k = 0; k < ng; k++)
+            if (strlen(out[k]) == len && memcmp(out[k], s, len) == 0) { dup = 1; break; }
+        if (dup) continue;
+        memcpy(out[ng], s, len);
+        out[ng][len] = '\0';
+        ng++;
+    }
+    return ng;
+}
+
 /* LIKE 转义：\ % _ 都是通配符，用户输入的必须当字面量 */
 static void like_literal(const char *s, char *out, size_t n)
 {
@@ -165,15 +207,28 @@ typedef struct { uint32_t *v; int n, cap; } IdList;
 
 static int ids_push(IdList *l, uint32_t id)
 {
+    /* 主库 bigram 与 sidecar trigram 会召回同一批 id；重复候选会让同样的
+       place 在 cand 表占两个坑，top-K 还可能挤出别的候选。保持有序后二分
+       查找 + 一次 memmove，避免逐条线性比较退化成 O(n²)。 */
+    int lo = 0, hi = l->n;                 /* 第一个 >= id 的位置 */
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (l->v[mid] < id) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo < l->n && l->v[lo] == id) return 0;
     if (l->n >= l->cap) {
         int nc = l->cap ? l->cap * 2 : 512;
         if (nc > CAND_MAX) nc = CAND_MAX;
-        if (l->n >= nc) return 0;              /* 到上限就丢弃（后面还有更好的？没有，但保住了耗时） */
+        if (l->n >= nc) return 0;          /* 到上限就丢弃，保住耗时 */
         uint32_t *nv = realloc(l->v, (size_t)nc * sizeof(uint32_t));
         if (!nv) return -1;
         l->v = nv; l->cap = nc;
     }
-    l->v[l->n++] = id;
+    if (lo < l->n)
+        memmove(l->v + lo + 1, l->v + lo, (size_t)(l->n - lo) * sizeof(uint32_t));
+    l->v[lo] = id;
+    l->n++;
     return 0;
 }
 
@@ -216,12 +271,8 @@ static int ids_by_prefix(SearchDb *d, const char *q, IdList *out)
             -1, &st, NULL) != SQLITE_OK) return -1;
     sqlite3_bind_text(st, 1, pat, -1, SQLITE_TRANSIENT);
     while (sqlite3_step(st) == SQLITE_ROW) {
-        uint32_t id = (uint32_t)sqlite3_column_int64(st, 0);
-        /* 同一个 place 可能有多个以该字开头的 gram，去重 */
-        int dup = 0;
-        for (int i = 0; i < out->n; i++) if (out->v[i] == id) { dup = 1; break; }
-        if (dup) continue;
-        if (ids_push(out, id) != 0) break;
+        /* 同一个 place 可能有多个以该字开头的 gram；ids_push 负责去重 */
+        if (ids_push(out, (uint32_t)sqlite3_column_int64(st, 0)) != 0) break;
         if (out->n >= CAND_MAX) break;
     }
     sqlite3_finalize(st);
@@ -241,6 +292,210 @@ static int ids_by_scan(SearchDb *d, const char *q, IdList *out)
             "SELECT id FROM place WHERE name LIKE ?1 ESCAPE '\\' LIMIT 2000",
             -1, &st, NULL) != SQLITE_OK) return -1;
     sqlite3_bind_text(st, 1, pat, -1, SQLITE_TRANSIENT);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        if (ids_push(out, (uint32_t)sqlite3_column_int64(st, 0)) != 0) break;
+        if (out->n >= CAND_MAX) break;
+    }
+    sqlite3_finalize(st);
+    return 0;
+}
+
+/* ---- sidecar 索引召回 ----------------------------------------------------
+ * 三个入口（trigram / 地址核 / 短词扫描）都复用相同的分类/瓦片过滤片段。
+ * 这里产生的 id 与主库 bigram id 走同一个 IdList，最终仍由 cand_push 复核。 */
+static int idx_append_joins(char *sql, size_t cap, int *pos,
+                            const SearchQueryOpts *opts)
+{
+    int cat = opts && opts->category && *opts->category;
+    int tile = opts && opts->have_tile;
+    int n;
+    if (cat) {
+        n = snprintf(sql + *pos, cap - (size_t)*pos,
+                     " JOIN feature_category fc ON fc.feature_id=f.id");
+        if (n < 0 || (size_t)n >= cap - (size_t)*pos) return -1;
+        *pos += n;
+    }
+    if (tile) {
+        n = snprintf(sql + *pos, cap - (size_t)*pos,
+                     " JOIN tile_feature tf ON tf.feature_id=f.id");
+        if (n < 0 || (size_t)n >= cap - (size_t)*pos) return -1;
+        *pos += n;
+    }
+    return 0;
+}
+
+static int idx_append_where(char *sql, size_t cap, int *pos, int *where,
+                            const SearchQueryOpts *opts, int *nparam)
+{
+    int cat = opts && opts->category && *opts->category;
+    int tile = opts && opts->have_tile;
+    int n;
+    if (cat) {
+        n = snprintf(sql + *pos, cap - (size_t)*pos,
+                     "%s fc.category_id IN ("
+                     "SELECT id FROM category WHERE name=? UNION "
+                     "SELECT id FROM category WHERE parent_id="
+                     "(SELECT id FROM category WHERE name=?))",
+                     *where ? " AND" : " WHERE");
+        if (n < 0 || (size_t)n >= cap - (size_t)*pos) return -1;
+        *pos += n; *where = 1; *nparam += 2;
+    }
+    if (tile) {
+        n = snprintf(sql + *pos, cap - (size_t)*pos,
+                     "%s tf.tile_z=? AND tf.tile_x=? AND tf.tile_y=?",
+                     *where ? " AND" : " WHERE");
+        if (n < 0 || (size_t)n >= cap - (size_t)*pos) return -1;
+        *pos += n; *where = 1; *nparam += 3;
+    }
+    return 0;
+}
+
+/* 类别别名唯一可信源在 sidecar 的 category_alias 表（由建库脚本写入）；
+ * 这里不再内嵌中英对照，避免 C/Python 两份表漂移。旧库没有该表时原样返回。 */
+static void idx_category_canonical(SearchDb *d, const char *s,
+                                   char *out, size_t cap)
+{
+    snprintf(out, cap, "%s", s ? s : "");
+    if (!d || !d->idx_db || !s || !*s) return;
+    sqlite3_stmt *st = NULL;
+    static const char *sql =
+        "SELECT canonical FROM category_alias WHERE alias=?1 "
+        "UNION SELECT name FROM category WHERE name=?1 LIMIT 1";
+    if (sqlite3_prepare_v2(d->idx_db, sql, -1, &st, NULL) != SQLITE_OK) return;
+    sqlite3_bind_text(st, 1, s, -1, SQLITE_TRANSIENT);
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        const unsigned char *v = sqlite3_column_text(st, 0);
+        if (v) snprintf(out, cap, "%s", (const char *)v);
+    }
+    sqlite3_finalize(st);
+}
+
+static int idx_bind_filters(SearchDb *d, sqlite3_stmt *st,
+                            const SearchQueryOpts *opts, int *nparam)
+{
+    int cat = opts && opts->category && *opts->category;
+    int tile = opts && opts->have_tile;
+    if (cat) {
+        char cn[96];
+        idx_category_canonical(d, opts->category, cn, sizeof(cn));
+        sqlite3_bind_text(st, (*nparam)++, cn, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, (*nparam)++, cn, -1, SQLITE_TRANSIENT);
+    }
+    if (tile) {
+        sqlite3_bind_int(st, (*nparam)++, d->idx_tile_z ? d->idx_tile_z : TILE_Z_SIDECAR);
+        sqlite3_bind_int(st, (*nparam)++, opts->tile_x);
+        sqlite3_bind_int(st, (*nparam)++, opts->tile_y);
+    }
+    return 0;
+}
+
+static int idx_ids_by_trigrams(SearchDb *d, char tri[][GRAM_BYTES], int nt,
+                               const SearchQueryOpts *opts, IdList *out)
+{
+    if (!d->idx_db || !d->idx_enabled || nt <= 0) return 0;
+    char sql[2304];
+    int pos = snprintf(sql, sizeof(sql), "SELECT f.id FROM feature f");
+    if (pos < 0 || (size_t)pos >= sizeof(sql)) return -1;
+    if (idx_append_joins(sql, sizeof(sql), &pos, opts) != 0) return -1;
+    for (int i = 0; i < nt; i++) {
+        int n = snprintf(sql + pos, sizeof(sql) - (size_t)pos,
+                         " JOIN name_trigram t%d ON t%d.feature_id=f.id", i, i);
+        if (n < 0 || (size_t)n >= sizeof(sql) - (size_t)pos) return -1;
+        pos += n;
+    }
+    int where = 0, nparam = 0;
+    if (idx_append_where(sql, sizeof(sql), &pos, &where, opts, &nparam) != 0) return -1;
+    if (where) {
+        for (int i = 0; i < nt; i++) {
+            int n = snprintf(sql + pos, sizeof(sql) - (size_t)pos,
+                             " AND t%d.token=?", i);
+            if (n < 0 || (size_t)n >= sizeof(sql) - (size_t)pos) return -1;
+            pos += n;
+        }
+    } else {
+        for (int i = 0; i < nt; i++) {
+            int n = snprintf(sql + pos, sizeof(sql) - (size_t)pos,
+                             "%s t%d.token=?", i ? " AND" : " WHERE", i);
+            if (n < 0 || (size_t)n >= sizeof(sql) - (size_t)pos) return -1;
+            pos += n;
+        }
+    }
+    nparam += nt;
+    int n = snprintf(sql + pos, sizeof(sql) - (size_t)pos, " GROUP BY f.id");
+    if (n < 0 || (size_t)n >= sizeof(sql) - (size_t)pos) return -1;
+
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(d->idx_db, sql, -1, &st, NULL) != SQLITE_OK) return -1;
+    int p = 1;
+    idx_bind_filters(d, st, opts, &p);
+    for (int i = 0; i < nt; i++)
+        sqlite3_bind_text(st, p++, tri[i], -1, SQLITE_TRANSIENT);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        if (ids_push(out, (uint32_t)sqlite3_column_int64(st, 0)) != 0) break;
+        if (out->n >= CAND_MAX) break;
+    }
+    sqlite3_finalize(st);
+    return 0;
+}
+
+static int idx_ids_by_addr(SearchDb *d, const char *qn,
+                           const SearchQueryOpts *opts, IdList *out)
+{
+    if (!d->idx_db || !d->idx_enabled || !*qn) return 0;
+    char sql[1536], lit[160], pat[180];
+    int pos = snprintf(sql, sizeof(sql),
+                       "SELECT f.id FROM feature f"
+                       " JOIN address_core ac ON ac.feature_id=f.id");
+    if (pos < 0 || (size_t)pos >= sizeof(sql)) return -1;
+    if (idx_append_joins(sql, sizeof(sql), &pos, opts) != 0) return -1;
+    int where = 0, nparam = 0;
+    if (idx_append_where(sql, sizeof(sql), &pos, &where, opts, &nparam) != 0) return -1;
+    int n = snprintf(sql + pos, sizeof(sql) - (size_t)pos,
+                     "%s ac.core LIKE ? ESCAPE '\\' GROUP BY f.id",
+                     where ? " AND" : " WHERE");
+    if (n < 0 || (size_t)n >= sizeof(sql) - (size_t)pos) return -1;
+    (void)nparam;
+
+    like_literal(qn, lit, sizeof(lit));
+    snprintf(pat, sizeof(pat), "%%%s%%", lit);
+
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(d->idx_db, sql, -1, &st, NULL) != SQLITE_OK) return -1;
+    int p = 1;
+    idx_bind_filters(d, st, opts, &p);
+    sqlite3_bind_text(st, p, pat, -1, SQLITE_TRANSIENT);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        if (ids_push(out, (uint32_t)sqlite3_column_int64(st, 0)) != 0) break;
+        if (out->n >= CAND_MAX) break;
+    }
+    sqlite3_finalize(st);
+    return 0;
+}
+
+static int idx_ids_by_scan(SearchDb *d, const char *qn,
+                           const SearchQueryOpts *opts, IdList *out)
+{
+    if (!d->idx_db || !d->idx_enabled || !*qn) return 0;
+    char sql[1536], lit[160], pat[180];
+    int pos = snprintf(sql, sizeof(sql), "SELECT f.id FROM feature f");
+    if (pos < 0 || (size_t)pos >= sizeof(sql)) return -1;
+    if (idx_append_joins(sql, sizeof(sql), &pos, opts) != 0) return -1;
+    int where = 0, nparam = 0;
+    if (idx_append_where(sql, sizeof(sql), &pos, &where, opts, &nparam) != 0) return -1;
+    int n = snprintf(sql + pos, sizeof(sql) - (size_t)pos,
+                     "%s f.name LIKE ? ESCAPE '\\' GROUP BY f.id LIMIT 4000",
+                     where ? " AND" : " WHERE");
+    if (n < 0 || (size_t)n >= sizeof(sql) - (size_t)pos) return -1;
+    (void)nparam;
+
+    like_literal(qn, lit, sizeof(lit));
+    snprintf(pat, sizeof(pat), "%%%s%%", lit);
+
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(d->idx_db, sql, -1, &st, NULL) != SQLITE_OK) return -1;
+    int p = 1;
+    idx_bind_filters(d, st, opts, &p);
+    sqlite3_bind_text(st, p, pat, -1, SQLITE_TRANSIENT);
     while (sqlite3_step(st) == SQLITE_ROW) {
         if (ids_push(out, (uint32_t)sqlite3_column_int64(st, 0)) != 0) break;
         if (out->n >= CAND_MAX) break;
@@ -329,6 +584,173 @@ static int cand_push(const char *nm, double la, double lo, int kind, int weight,
     return 1;
 }
 
+/* 读取 <sidecar>.meta 里的整数项；缺文件/缺键时回落默认值。 */
+static int idx_meta_int(const char *db_path, const char *key, int fallback)
+{
+    char mp[1200];
+    int n = snprintf(mp, sizeof(mp), "%s.meta", db_path ? db_path : "");
+    if (n < 0 || (size_t)n >= sizeof(mp)) return fallback;
+    FILE *f = fopen(mp, "r");
+    if (!f) return fallback;
+    int value = fallback;
+    char line[256];
+    while (fgets(line, sizeof(line), f)) {
+        char *eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = '\0';
+        char *k = line;
+        while (*k == ' ' || *k == '\t' || *k == '\r' || *k == '\n') k++;
+        char *v = eq + 1;
+        while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n') v++;
+        char *end = v + strlen(v);
+        while (end > v && (end[-1] == '\r' || end[-1] == '\n' ||
+                           end[-1] == ' ' || end[-1] == '\t')) end--;
+        *end = '\0';
+        if (strcmp(k, key) == 0 && *v) { value = atoi(v); break; }
+    }
+    fclose(f);
+    return value > 0 ? value : fallback;
+}
+
+const char *search_index_path_for_db(const char *db_path, char *buf, size_t cap)
+{
+    const char *env = getenv("SKEDADDLE_SEARCH_INDEX");
+    if (env && !*env) return NULL;
+    if (env && *env) return env;
+    if (!db_path || !*db_path || cap == 0) return NULL;
+    const char *slash = strrchr(db_path, '/');
+    const char *base = slash ? slash + 1 : db_path;
+    if (strcmp(base, "search_index.db") == 0) return NULL;
+    size_t prefix = slash ? (size_t)(slash - db_path + 1) : 0;
+    if (prefix + strlen("search_index.db") + 1 > cap) return NULL;
+    memcpy(buf, db_path, prefix);
+    strcpy(buf + prefix, "search_index.db");
+    return buf;
+}
+
+int search_add_index(SearchDb *d, const char *path)
+{
+    if (!d) return -1;
+    if (d->idx_one) { sqlite3_finalize(d->idx_one); d->idx_one = NULL; }
+    if (d->idx_db) { sqlite3_close(d->idx_db); d->idx_db = NULL; }
+    d->idx_db = NULL; d->idx_one = NULL;
+    d->idx_enabled = 0;
+    d->idx_tile_z = 0;
+    d->idx_schema_version = 0;
+    if (!path || !*path) return 0;
+
+    int schema = idx_meta_int(path, "schema_version", INDEX_VERSION_SIDECAR);
+    if (schema != INDEX_VERSION_SIDECAR) return -1;
+    int tile_z = idx_meta_int(path, "tile_z", TILE_Z_SIDECAR);
+
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+        if (db) sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db,
+            "SELECT name,lat,lon,kind,weight,sub FROM feature WHERE id=?",
+            -1, &st, NULL) != SQLITE_OK) {
+        if (st) sqlite3_finalize(st);
+        sqlite3_close(db);
+        return -1;
+    }
+    d->idx_db = db;
+    d->idx_one = st;
+    d->idx_enabled = 1;
+    d->idx_tile_z = tile_z > 0 ? tile_z : TILE_Z_SIDECAR;
+    d->idx_schema_version = schema;
+    return 0;
+}
+
+void search_set_index_enabled(SearchDb *d, int enabled)
+{
+    if (d) d->idx_enabled = enabled ? 1 : 0;
+}
+
+static int idx_count(sqlite3 *db, const char *sql)
+{
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) return 0;
+    int n = sqlite3_step(st) == SQLITE_ROW ? sqlite3_column_int(st, 0) : 0;
+    sqlite3_finalize(st);
+    return n;
+}
+
+int search_index_info(SearchDb *d, SearchIndexInfo *out)
+{
+    if (!out) return -1;
+    memset(out, 0, sizeof(*out));
+    if (!d || !d->idx_db) return 0;
+    out->attached = 1;
+    out->tile_z = d->idx_tile_z ? d->idx_tile_z : TILE_Z_SIDECAR;
+    out->schema_version = d->idx_schema_version;
+    out->feature_count = idx_count(d->idx_db, "SELECT COUNT(*) FROM feature");
+    out->tile_count = idx_count(d->idx_db, "SELECT COUNT(*) FROM tile_feature");
+    out->address_count = idx_count(d->idx_db, "SELECT COUNT(*) FROM address_core");
+    out->trigram_count = idx_count(d->idx_db, "SELECT COUNT(*) FROM name_trigram");
+    out->category_count = idx_count(d->idx_db, "SELECT COUNT(*) FROM category");
+    out->alias_count = idx_count(d->idx_db, "SELECT COUNT(*) FROM category_alias");
+    out->render_level_count = idx_count(d->idx_db, "SELECT COUNT(*) FROM render_level");
+    out->routing_profile_count = idx_count(d->idx_db, "SELECT COUNT(*) FROM routing_profile");
+    out->routing_asset_count = idx_count(d->idx_db, "SELECT COUNT(*) FROM routing_asset");
+    return 0;
+}
+
+/* Web Mercator 瓦片坐标，与 Python 建库端 ll_to_tile() 同口径。 */
+static void idx_ll_to_tile(double lat, double lon, int z, int *tx, int *ty)
+{
+    double n = (double)(1 << z);
+    if (lat > 85.05112878) lat = 85.05112878;
+    if (lat < -85.05112878) lat = -85.05112878;
+    if (lon > 180.0) lon = 180.0;
+    if (lon < -180.0) lon = -180.0;
+    double x = (lon + 180.0) / 360.0 * n;
+    double r = lat * 3.14159265358979323846 / 180.0;
+    double y = (1.0 - log(tan(r) + 1.0 / cos(r)) / 3.14159265358979323846)
+             / 2.0 * n;
+    int ix = (int)floor(x), iy = (int)floor(y);
+    int hi = (1 << z) - 1;
+    if (ix < 0) ix = 0; else if (ix > hi) ix = hi;
+    if (iy < 0) iy = 0; else if (iy > hi) iy = hi;
+    if (tx) *tx = ix;
+    if (ty) *ty = iy;
+}
+
+/* 外部 POI 没进 sidecar，但 sub 与 SUB_CATEGORY 一一对应，可以在过滤查询里
+ * 复用同一套分类/瓦片口径，而不是被整段排除。 */
+static const char *ext_sub_category(int sub)
+{
+    switch (sub) {
+        case 1:  return "transit";
+        case 2:  return "education";
+        case 3:  return "medical";
+        case 4:  return "tourism";
+        case 5:  return "service";
+        default: return "other";
+    }
+}
+
+static int ext_matches_opts(SearchDb *d, const SearchExtPoi *e,
+                            const SearchQueryOpts *opts)
+{
+    if (!opts) return 1;
+    if (opts->category && *opts->category) {
+        char want[96];
+        idx_category_canonical(d, opts->category, want, sizeof(want));
+        if (strcmp(want, "poi") != 0 && strcmp(want, ext_sub_category(e->sub)) != 0)
+            return 0;
+    }
+    if (opts->have_tile) {
+        int tx = 0, ty = 0;
+        idx_ll_to_tile(e->lat, e->lon,
+                       d->idx_tile_z ? d->idx_tile_z : TILE_Z_SIDECAR, &tx, &ty);
+        if (tx != opts->tile_x || ty != opts->tile_y) return 0;
+    }
+    return 1;
+}
+
 SearchDb *search_open(const char *db_path)
 {
     if (!db_path) return NULL;
@@ -342,6 +764,10 @@ SearchDb *search_open(const char *db_path)
     d->db = db;
     sqlite3_prepare_v2(db, "SELECT name,lat,lon,kind,weight FROM place WHERE id=?",
                        -1, &d->st_one, NULL);
+
+    char ibuf[1024];
+    const char *ip = search_index_path_for_db(db_path, ibuf, sizeof(ibuf));
+    if (ip) search_add_index(d, ip);
     return d;
 }
 
@@ -363,7 +789,9 @@ void search_close(SearchDb *d)
 {
     if (!d) return;
     if (d->st_one) sqlite3_finalize(d->st_one);
+    if (d->idx_one) sqlite3_finalize(d->idx_one);
     if (d->db) sqlite3_close(d->db);
+    if (d->idx_db) sqlite3_close(d->idx_db);
     free(d->ext);
     free(d);
 }
@@ -431,6 +859,16 @@ int search_query(SearchDb *d, const char *q,
                  double max_dist_m, int kind_max, int limit,
                  SearchHit *out, int cap, int *n_out, uint64_t *elapsed_ms)
 {
+    return search_query_ex(d, q, NULL, have_center, clat, clon,
+                           max_dist_m, kind_max, limit, out, cap, n_out,
+                           elapsed_ms);
+}
+
+int search_query_ex(SearchDb *d, const char *q, const SearchQueryOpts *opts,
+                    int have_center, double clat, double clon,
+                    double max_dist_m, int kind_max, int limit,
+                    SearchHit *out, int cap, int *n_out, uint64_t *elapsed_ms)
+{
     if (n_out) *n_out = 0;
     if (elapsed_ms) *elapsed_ms = 0;
     if (!d || !out || cap <= 0) return -1;
@@ -438,37 +876,47 @@ int search_query(SearchDb *d, const char *q,
 
     clock_t t0 = clock();
 
-    /* ★ 查询与建库共用一份地址规范化：用户输入「建国路 88 号」与库里
-       「建国路88」的 bigram / 子串复核才能对上。普通地名是恒等变换，
-       旧查询结果逐条不变（负向对照）。 */
     char qn[256];
     search_normalize_addr(q, qn, sizeof(qn));
     if (!*qn) return 0;
 
-    /* ★ 门牌（kind 14）只在查询串含数字时参与召回：用户搜「中关村」要的是
-       地名，不是「中关村大街27」；门牌行进的是同一张 gram 表，不加门控会
-       挤占候选并把精确同名地名压到后面（11-11 实测 search_cli 断言变红）。
-       门牌查询必然带号码数字 ⇒ 这条门控不影响任何门牌搜索，且让不含数字的
-       普通查询与改动前逐条一致（负向对照）。14 与 places_build.c 的
-       PLK_ADDRESS 双处锚定（search 层不能 include 建库端头）。 */
     int q_has_digit = 0;
     for (const char *p = qn; *p; p++)
         if (*p >= '0' && *p <= '9') { q_has_digit = 1; break; }
 
-    char grams[MAX_GRAMS][GRAM_BYTES];
-    int nchars = 0;
-    int ng = search_bigrams(qn, grams, MAX_GRAMS, &nchars);
+    int sidecar = d->idx_db && d->idx_enabled;
+    int filtered = opts && ((opts->category && *opts->category) || opts->have_tile);
+    /* 分类 / 瓦片过滤只有 sidecar 能答；没挂 sidecar 时宁可返回 0，也不
+       悄悄忽略条件返回"看起来正常但条件没生效"的结果。 */
+    if (filtered && !sidecar) return 0;
 
     IdList ids = { 0 };
-    if (ng > 0) {
-        ids_by_grams(d, grams, ng, &ids);
-    } else {
-        /* 单字（或空）：先走 gram 前缀，没结果再全表兜底 */
-        ids_by_prefix(d, qn, &ids);
-        if (ids.n == 0) {
-            free(ids.v);
-            ids.v = NULL; ids.n = ids.cap = 0;
-            ids_by_scan(d, qn, &ids);
+    if (!filtered) {
+        char grams[MAX_GRAMS][GRAM_BYTES];
+        int nchars = 0;
+        int ng = search_bigrams(qn, grams, MAX_GRAMS, &nchars);
+        if (ng > 0) {
+            ids_by_grams(d, grams, ng, &ids);
+        } else {
+            ids_by_prefix(d, qn, &ids);
+            if (ids.n == 0) {
+                free(ids.v);
+                ids.v = NULL; ids.n = ids.cap = 0;
+                ids_by_scan(d, qn, &ids);
+            }
+        }
+    }
+
+    if (sidecar) {
+        char tri[MAX_GRAMS][GRAM_BYTES];
+        int nchars = 0;
+        int nt = search_trigrams(qn, tri, MAX_GRAMS, &nchars);
+        /* 普通单字查询主库已有前缀/兜底，sidecar 再全表扫一遍只会翻倍耗时；
+           但分类/瓦片过滤必须走 sidecar，短词时也要让它自己扫。 */
+        if (nt > 0 || filtered) {
+            if (nt > 0) idx_ids_by_trigrams(d, tri, nt, opts, &ids);
+            else        idx_ids_by_scan(d, qn, opts, &ids);
+            if (q_has_digit) idx_ids_by_addr(d, qn, opts, &ids);
         }
     }
 
@@ -476,41 +924,47 @@ int search_query(SearchDb *d, const char *q,
     if (lim > LIMIT_MAX) lim = LIMIT_MAX;
     if (lim > cap) lim = cap;
 
-    /* 候选表要同时装 DB 召回和外部 POI：容量按两路上界之和一次开够。
-       ★ 外部数据为空时 ncap 与改动前完全相同（(ids.n?ids.n:1) ⇒ 0 条时 +1），
-         后续逐条复核/打分逻辑一字未变 ⇒ 查询结果逐条不变。 */
     size_t ncap = (size_t)(ids.n > 0 ? ids.n : 0)
                 + (size_t)(d->n_ext > 0 ? d->n_ext : 0) + 1;
     Cand *cand = malloc(ncap * sizeof(Cand));
+    if (!cand) { free(ids.v); return -1; }
     int nc = 0;
-    if (cand && d->st_one) {
-        for (int i = 0; i < ids.n; i++) {
+
+    for (int i = 0; i < ids.n; i++) {
+        sqlite3_stmt *st = NULL;
+        if (d->st_one) {
             sqlite3_reset(d->st_one);
             sqlite3_bind_int64(d->st_one, 1, (sqlite3_int64)ids.v[i]);
-            if (sqlite3_step(d->st_one) != SQLITE_ROW) continue;
-            const unsigned char *nm = sqlite3_column_text(d->st_one, 0);
-            if (!nm) continue;
-
-            cand_push((const char *)nm,
-                      sqlite3_column_double(d->st_one, 1),
-                      sqlite3_column_double(d->st_one, 2),
-                      sqlite3_column_int(d->st_one, 3),
-                      sqlite3_column_int(d->st_one, 4),
-                      qn, q_has_digit, kind_max,
-                      have_center, clat, clon, max_dist_m,
-                      cand, (int)ncap, &nc);
+            if (sqlite3_step(d->st_one) == SQLITE_ROW) st = d->st_one;
         }
+        /* .nm 内嵌地名库可能只是全国库的子集；sidecar 里的 id 在主库找不到时
+           用 sidecar 自己的 feature 行补详情。 */
+        if (!st && d->idx_one) {
+            sqlite3_reset(d->idx_one);
+            sqlite3_bind_int64(d->idx_one, 1, (sqlite3_int64)ids.v[i]);
+            if (sqlite3_step(d->idx_one) == SQLITE_ROW) st = d->idx_one;
+        }
+        if (!st) continue;
+        const unsigned char *nm = sqlite3_column_text(st, 0);
+        if (!nm) continue;
+        cand_push((const char *)nm,
+                  sqlite3_column_double(st, 1),
+                  sqlite3_column_double(st, 2),
+                  sqlite3_column_int(st, 3),
+                  sqlite3_column_int(st, 4),
+                  qn, q_has_digit, kind_max,
+                  have_center, clat, clon, max_dist_m,
+                  cand, (int)ncap, &nc);
     }
-    /* ★ 外部 POI：不经 bigram 召回（它们从没进过 gram 表），直接全量复核。
-       cand_push 与 DB 行共用同一份过滤与排序分，所以两路结果可以直接混排。 */
-    if (cand) {
-        for (int i = 0; i < d->n_ext; i++) {
-            const SearchExtPoi *e = &d->ext[i];
-            cand_push(e->name, e->lat, e->lon, e->kind, e->weight,
-                      qn, q_has_digit, kind_max,
-                      have_center, clat, clon, max_dist_m,
-                      cand, (int)ncap, &nc);
-        }
+
+    /* 外部 POI 的 sub / 坐标能回答同样的分类与瓦片条件，过滤查询也参与并集。 */
+    for (int i = 0; i < d->n_ext; i++) {
+        const SearchExtPoi *e = &d->ext[i];
+        if (!ext_matches_opts(d, e, opts)) continue;
+        cand_push(e->name, e->lat, e->lon, e->kind, e->weight,
+                  qn, q_has_digit, kind_max,
+                  have_center, clat, clon, max_dist_m,
+                  cand, (int)ncap, &nc);
     }
     free(ids.v);
 
@@ -534,32 +988,10 @@ int search_query(SearchDb *d, const char *q,
  * ★ kind 分组与 places_build.c 的 PLK_* 常量双处锚定（search 层不能
  *   include 建库端头）：1/2 省市、3/4/6/7/9 区县片区、13 路名、14 门牌。
  * ------------------------------------------------------------------------- */
-int search_reverse(SearchDb *d, double lat, double lon, double radius_m,
-                   char *out, size_t cap)
+static void reverse_collect(sqlite3_stmt *st, double lat, double lon,
+                            double radius_m,
+                            char best[4][96], double bd[4])
 {
-    if (!d || !d->db || !out || cap == 0) return -1;
-    out[0] = '\0';
-    if (radius_m <= 0.0) radius_m = 3000.0;
-
-    /* 粗 bbox：1° 纬 ≈ 111320 m；经距按 cos(lat) 放大（极区钳到 0.01）。 */
-    double dlat = radius_m / 111320.0;
-    double cs = cos(lat * 3.14159265358979323846 / 180.0);
-    if (cs < 0.01) cs = 0.01;
-    double dlon = radius_m / (111320.0 * cs);
-
-    sqlite3_stmt *st = NULL;
-    static const char *sql =
-        "SELECT name,kind,lat,lon FROM place "
-        "WHERE lat BETWEEN ?1 AND ?2 AND lon BETWEEN ?3 AND ?4 "
-        "AND kind IN (1,2,3,4,6,7,9,13,14)";
-    if (sqlite3_prepare_v2(d->db, sql, -1, &st, NULL) != SQLITE_OK) return -1;
-    sqlite3_bind_double(st, 1, lat - dlat);
-    sqlite3_bind_double(st, 2, lat + dlat);
-    sqlite3_bind_double(st, 3, lon - dlon);
-    sqlite3_bind_double(st, 4, lon + dlon);
-
-    char best[4][96] = { {0}, {0}, {0}, {0} };
-    double bd[4] = { radius_m + 1, radius_m + 1, radius_m + 1, radius_m + 1 };
     while (sqlite3_step(st) == SQLITE_ROW) {
         const unsigned char *nm = sqlite3_column_text(st, 0);
         if (!nm || !*nm) continue;
@@ -573,11 +1005,77 @@ int search_reverse(SearchDb *d, double lat, double lon, double radius_m,
         double dm = sk_haversine_m(lat, lon,
                                    sqlite3_column_double(st, 2),
                                    sqlite3_column_double(st, 3));
-        if (dm < bd[g]) {
+        if (dm <= radius_m && dm < bd[g]) {
             bd[g] = dm;
             snprintf(best[g], sizeof(best[g]), "%s", (const char *)nm);
         }
     }
+}
+
+int search_reverse(SearchDb *d, double lat, double lon, double radius_m,
+                   char *out, size_t cap)
+{
+    if (!d || !d->db || !out || cap == 0) return -1;
+    out[0] = '\0';
+    if (radius_m <= 0.0) radius_m = 3000.0;
+
+    /* 粗 bbox：1° 纬 ≈ 111320 m；经距按 cos(lat) 放大（极区钳到 0.01）。 */
+    double dlat = radius_m / 111320.0;
+    double cs = cos(lat * 3.14159265358979323846 / 180.0);
+    if (cs < 0.01) cs = 0.01;
+    double dlon = radius_m / (111320.0 * cs);
+
+    char best[4][96] = { {0}, {0}, {0}, {0} };
+    double bd[4] = { radius_m + 1, radius_m + 1, radius_m + 1, radius_m + 1 };
+    sqlite3_stmt *st = NULL;
+    int sidecar_used = 0;
+
+    if (d->idx_db && d->idx_enabled) {
+        int z = d->idx_tile_z ? d->idx_tile_z : TILE_Z_SIDECAR;
+        int x0 = 0, y0 = 0, x1 = 0, y1 = 0;
+        idx_ll_to_tile(lat + dlat, lon - dlon, z, &x0, &y0);
+        idx_ll_to_tile(lat - dlat, lon + dlon, z, &x1, &y1);
+        if (x0 > x1) { int t = x0; x0 = x1; x1 = t; }
+        if (y0 > y1) { int t = y0; y0 = y1; y1 = t; }
+        static const char *sql =
+            "SELECT CASE WHEN f.kind=14 AND ac.core<>'' THEN ac.core ELSE f.name END,"
+            "f.kind,f.lat,f.lon "
+            "FROM tile_feature tf JOIN feature f ON f.id=tf.feature_id "
+            "LEFT JOIN address_core ac ON ac.feature_id=f.id "
+            "WHERE tf.tile_z=?1 AND tf.tile_x BETWEEN ?2 AND ?3 "
+            "AND tf.tile_y BETWEEN ?4 AND ?5 "
+            "AND f.lat BETWEEN ?6 AND ?7 AND f.lon BETWEEN ?8 AND ?9 "
+            "AND f.kind IN (1,2,3,4,6,7,9,13,14) GROUP BY f.id";
+        if (sqlite3_prepare_v2(d->idx_db, sql, -1, &st, NULL) == SQLITE_OK) {
+            sqlite3_bind_int(st, 1, z);
+            sqlite3_bind_int(st, 2, x0);
+            sqlite3_bind_int(st, 3, x1);
+            sqlite3_bind_int(st, 4, y0);
+            sqlite3_bind_int(st, 5, y1);
+            sqlite3_bind_double(st, 6, lat - dlat);
+            sqlite3_bind_double(st, 7, lat + dlat);
+            sqlite3_bind_double(st, 8, lon - dlon);
+            sqlite3_bind_double(st, 9, lon + dlon);
+            sidecar_used = 1;
+        } else if (st) {
+            sqlite3_finalize(st);
+            st = NULL;
+        }
+    }
+
+    if (!sidecar_used) {
+        static const char *sql =
+            "SELECT name,kind,lat,lon FROM place "
+            "WHERE lat BETWEEN ?1 AND ?2 AND lon BETWEEN ?3 AND ?4 "
+            "AND kind IN (1,2,3,4,6,7,9,13,14)";
+        if (sqlite3_prepare_v2(d->db, sql, -1, &st, NULL) != SQLITE_OK) return -1;
+        sqlite3_bind_double(st, 1, lat - dlat);
+        sqlite3_bind_double(st, 2, lat + dlat);
+        sqlite3_bind_double(st, 3, lon - dlon);
+        sqlite3_bind_double(st, 4, lon + dlon);
+    }
+
+    reverse_collect(st, lat, lon, radius_m, best, bd);
     sqlite3_finalize(st);
 
     const char *parts[4] = { best[0], best[1], best[2], best[3] };

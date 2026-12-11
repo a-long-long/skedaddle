@@ -429,6 +429,10 @@ run font_cjk "FONT-CJK-OK" "$BUILD/skedaddle_font_cjk_check"
 #     判据照样通过 ⇒ 那种对照是假的，测不出检查器有没有在干活。）
 run font_cjk_neg "FONT-CJK-OK" "$BUILD/skedaddle_font_cjk_check" --negative
 
+# ---- 字体加载/字形光栅化与方向性预取（已构建但此前没有 gate）----
+run font_selftest "FONT SELFTEST PASS" "$BUILD/skedaddle_font_selftest"
+run prefetch "PREFETCH-OK" "$BUILD/skedaddle_prefetch_selftest"
+
 # ---- Qt 前端的 UI 交互自检 ----
 #
 # "搜索栏改成按钮、点击才出现" 这类交互，**截图只能证明静态样子对**，
@@ -468,6 +472,12 @@ if [ -x "$BUILD/skedaddle" ] || [ -x "$BUILD/skedaddle.exe" ]; then
     run qt_ui_test "QT-UI-OK" qt_run \
         env APPDATA="$CFG_UIT/appdata" XDG_CONFIG_HOME="$CFG_UIT/xdg" \
         "$(exefile2 "$BUILD/skedaddle")" --ui-test --w=900 --h=600
+
+    # --dl-test 已随下载对话框迁到工作台。旧实现打印 dl_skipped 后 return 0，
+    # 是假绿；现在必须非 0 且给出明确迁移标记。网络依赖本身仍不进 regress。
+    run_neg dl_test_removed "DL-TEST-REMOVED" qt_run \
+        env APPDATA="$CFG_UIT/appdata" XDG_CONFIG_HOME="$CFG_UIT/xdg" \
+        "$(exefile2 "$BUILD/skedaddle")" --dl-test=beijing --w=900 --h=600
 
     # 卫星天顶图单元自检（独立可执行）：模拟星座数据合理 + 天顶图确实渲染出内容。
     # 不读设置、无需 App，故不必隔离配置；与 --ui-test 正交（它验交互链）。
@@ -528,6 +538,10 @@ if [ -x "$BUILD/skedaddle" ] || [ -x "$BUILD/skedaddle.exe" ]; then
         --shot=/tmp/skedaddle_regress/nomap.png --shot-nomap
 fi
 run search      "查询 中关村"  "$BUILD/skedaddle_search_cli"
+run search_index "sidecar 自检" "$BUILD/skedaddle_search_cli" \
+    --db="$ROOT/products/places_auto.db" --index-selftest --repeat=0
+run search_index_info "索引清单" "$BUILD/skedaddle_search_cli" \
+    --db="$ROOT/products/places_auto.db" --index-info --repeat=0
 # 新加的 POI 数据（外部 CSV）没进过建库器，靠运行期补充索引也要能被直接搜到。
 # ★ 负向对照单独一条：不灌外部数据时同一个词必须 0 条，否则上面那条判据是假绿。
 run search_ext_poi "外部POI" "$BUILD/skedaddle_search_cli" \
@@ -847,20 +861,20 @@ if [ -x "$BUILD/skedaddle.exe" ] || [ -x "$BUILD/skedaddle" ]; then
             --ovl-alpha=alpha_search=$pv --shot="$SHOTS/ovl_qts_$pv.bmp" \
             > "$SHOTS/ovl_qts_$pv.log" 2>&1
     done
-    # ★ --rect 必须框住**整个按钮**：判据 3（逐浮层独立）要求矩形外零变化。
+    # ★ --rect 必须框住**整个搜索浮层**：判据 3（逐浮层独立）要求矩形外零变化。
     #   ★ 2026-10-29 坐标随 UI 改版更新：远端取消顶栏菜单栏后，搜索浮层从
     #     顶栏下沿移到**画布左上角**，位置由代码固定（main_window.cpp 的
-    #     margin=10 ⇒ move(10,10)），不再随顶栏高度浮动 ⇒ 跨平台位置稳定了，
-    #     只有按钮**宽度**仍随平台字体度量浮动（图标+「搜索」二字）。
-    #     Linux 实测：按钮整体 x 10..93 / y 10..45（84x36），文字区 x 49..80。
-    #     矩形取 6,6,96,44（比按钮各留 4px 余量，够盖住 Windows 侧宽度浮动），
-    #     fgrect 取 45,18,40,20（框住文字区，两侧各留 4~5px 余量）。
+    #     margin=10 ⇒ move(10,10)），不再随顶栏高度浮动 ⇒ 跨平台位置稳定了。
+    #   ★ 2026-12-11：浮层里新增「逆地理」按钮，宽度从单个搜索按钮的 84px
+    #     扩到约 146px；rect 必须同步覆盖两个按钮，否则第二个按钮的淡入淡出
+    #     会被判成“矩形外变化”。取 6,6,180,44 给 Windows 字体度量留足余量。
+    #     fgrect 仍框「搜索」文字区（45,18,40,20），只验前景不被稀释。
     #     真误伤（串浮层）是标题栏那种上万 px 的整块变化，不会被这点余量放过去。
     #   ★ 负向对照随坐标更新重验过：注入"文字 pen 也乘系数"后，
     #     前景判据 20/800 ⇒ FAIL（阈值 60），判据仍有分辨力。
     if python3 "$ROOT/scripts/ovl_px.py" "$SHOTS/ovl_qts_100.bmp" \
             "$SHOTS/ovl_qts_75.bmp" "$SHOTS/ovl_qts_0.bmp" \
-            --rect=6,6,96,44 --fgrect=45,18,40,20 --fg-min=60 --pct=75 \
+            --rect=6,6,180,44 --fgrect=45,18,40,20 --fg-min=60 --pct=75 \
             > "$SHOTS/ovl_qts.log" 2>&1; then
         pass=$((pass + 1)); printf '%-28s OK   (Qt 搜索按钮：底板 75%% + 「搜索」字清晰)\n' "qt_ovl_text"
     else
@@ -975,6 +989,10 @@ run addr_reverse_empty   "负向对照" "$BUILD/skedaddle_search_cli" \
 run coverage_selftest   "COVERAGE-SELFTEST-OK"  python3 "$ROOT/scripts/check_province_coverage.py" --self-test
 run contour_chain       "CONTOUR-OK"            python3 "$ROOT/scripts/contour_chain_check.py"
 run contour_chain_neg   "CONTOUR-INJECT-CAUGHT" python3 "$ROOT/scripts/contour_chain_check.py" --inject
+
+# ---- 地形栅格生成：合成 .hgt → gen_terrain → .terr 头/像素契约 ----
+#   真实 SRTM 依赖网络；这里钉的是“生成器产物与 paint_terrain 的格式契约”。
+run terrain_chain       "TERRAIN-OK"            python3 "$ROOT/scripts/terrain_chain_check.py"
 
 # ---------------------------------------------------------------------------
 # M1（NMBIN-OPTIMIZATION-PLAN-2026-11-12.md）：字段表一致性 + 内容摘要。

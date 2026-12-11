@@ -129,11 +129,9 @@ public:
      *   DownloadDialog 就预选——原第②条弹窗文案断言随之删除。） */
     int runNoMapPromptForShot();
 
-    /* 无头下载自检（--dl-test=<geofabrik 叶子>，2026-11-13）：
-     * 开下载窗 → 预选叶子 → 真实下载（HEAD/Range/多点/续传全链路）
-     * → 等 .part 定稿为 sources/<叶子>-latest.osm.pbf → 等 sync_maps.sh 转换
-     * 退出。0 = 全链路通过；非 0 = 失败（日志打回 stderr 方便定位）。
-     * 网络依赖 ⇒ 不进默认 regress。实现在 main_window_uitest.cpp。 */
+    /* 无头下载自检入口（历史 --dl-test）。下载对话框已迁到 skedaddle_workbench，
+     * 本入口现只返回失败哨兵 DL-TEST-REMOVED，避免旧脚本把“跳过”当“通过”。
+     * 真实下载链路由工作台负责；网络依赖 ⇒ 不进默认 regress。 */
     int runDownloadSelfTest(const QString &leaf);
 
     /* 几何读取器（UI 自检 / 截图用）：浮层贴对了地方没有，只能问几何。
@@ -157,6 +155,7 @@ protected:
 private:
     void buildMenus();
     void clearMenus();                    /* 清空 m_menuMain 等子菜单（语言切换后重建） */
+    void refreshAltMenu();                /* 多方案结果 → 「备选方案」子菜单 */
     void rebuildGridCtx();                /* 重建「坐标网」右键菜单（多语言文本） */
     void buildSearchOverlay();            /* 左上角：搜索按钮 + 搜索框浮层 */
     void buildRightCol();
@@ -169,6 +168,9 @@ private:
     void doSearch(const QString &text);  /* 文本变化 → 查询 → 弹结果列表 */
     void commitHit(int idx);             /* 选中某条结果：跳过去 */
     void closeSearch();
+    void reverseAtCenter();              /* 逆地理：当前关注点 → 地址浮层 */
+    void showReverseResult(const QString &text);
+    void updateSearchHint();             /* sidecar 能力提示同步到搜索框/按钮 */
     void tick();                         /* 主循环一拍：画布 tick + UI 刷新 */
     /* 启动后探测系统区域/语言：与当前 lang 设置不一致且本 app 支持时，
      * 弹窗让用户决定是否切换；记录一次决定后不再打扰。仅交互模式（start）触发，
@@ -194,11 +196,18 @@ private:
     MapCanvas    *m_canvas;
     QWidget      *m_searchOverlay = nullptr; /* 左上角浮层容器（挂在画布上） */
     QToolButton  *m_searchBtn = nullptr; /* 「搜索」按钮（点它才出输入框） */
+    QToolButton  *m_revBtn    = nullptr; /* 「逆地理」按钮：视口中心 → 地址 */
     QLineEdit    *m_search = nullptr;    /* 搜索输入框（默认隐藏） */
     QListWidget  *m_hits   = nullptr;    /* 搜索结果浮层 */
+    QLabel       *m_reverseLabel = nullptr; /* 逆地理结果浮层 */
+    QTimer       *m_reverseTimer = nullptr; /* 逆地理结果自动收起 */
+    QString       m_indexHint;             /* sidecar 索引能力提示 */
     QListWidget  *m_steps  = nullptr;
     QTimer       *m_timer  = nullptr;
     QMenu        *m_menuMain = nullptr;  /* 右栏「菜单」按钮弹出的主菜单（同时挂在菜单栏） */
+    QMenu        *m_altsMenu = nullptr;  /* 「备选方案」子菜单（算路后动态填充） */
+    QList<QAction*> m_altActs;            /* 备选方案动作（与 feasible 方案一一对应） */
+    int           m_altSig = -1;          /* 备选方案菜单签名（避免每帧重建） */
     QMenu        *m_setMenu  = nullptr;   /* 「设置」子菜单（地图信息显示开关集中地） */
     QWidget      *m_rightOverlay = nullptr; /* 右上角浮层容器（挂在画布上） */
     /* ---- 无边框窗口（系统标题栏由 Qt::FramelessWindowHint 去掉）----
@@ -221,6 +230,7 @@ private:
     QAction      *m_gridShowAct = nullptr; /* 右键菜单「显示坐标网」勾选项 */
     QList<QAction*> m_datumActs;           /* ☰「设置」子菜单里的坐标系动作（与悬停提示同步） */
     QAction      *m_contourAct = nullptr;  /* 设置菜单「等高线」勾选项（与 O 键同步） */
+    QAction      *m_terrainAct = nullptr;  /* 设置菜单「地形底纹」勾选项 */
     QAction      *m_dayNightAct = nullptr; /* 设置菜单「夜间模式」勾选项（与 D 键、右栏昼/夜按钮同步） */
     QAction      *m_dayNightAutoAct = nullptr; /* 设置菜单「自动（日出日落）」勾选项 */
     /* 设置菜单里的地图信息显示 / 播报开关（原 SDL 设置面板承载的开关，#88 拆 SDL 壳后由 Qt 菜单接管） */

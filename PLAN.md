@@ -2723,3 +2723,84 @@ R2 消除符号级环后，`-Wl,--start-group` **不再需要**，已从 CMake �
   - 回归：**78 通过 / 3 失败**（3 项仍是环境缺失：beijing 无 `lanes.bin` / `disp.idx`）
   - 编译零警告（`-Werror`）；出图逐字节一致；UI 自测 33 项全过
 
+---
+
+## 54. 低缩世界底图 / 标注分层 / sidecar 搜索索引 / .nm 异步显示（2026-12-11）
+
+本轮是几条独立改动一起落地：低缩视图第一次有了"地球"（而不是一片空白），
+地名标注从"kind 阈值"改成"按比例尺分层"，搜索有了 sidecar 索引，
+`.nm` 显示层不再卡主线程。逐项记录，末尾列出仍未做的。
+
+### 54.1 低缩世界底图（`src/render/world_basemap.{h,c}`）
+
+- **数据**：Natural Earth 50m（陆地 / 国界 / 城市），由 `scripts/gen_world_basemap.py`
+  生成 `products/world_basemap.bin`（约 560 KB）。`sync_maps.sh` 用 `--if-stale` 增量重建，
+  **失败只 WARN**，不计 FAIL —— 没有它只是退回纯背景，不该让整条同步链变红。
+- **层级**：铺在真实路网之下、省界与省会标注之上。有真实数据时被完全盖住，
+  无图区给出"位置示意"而不是空白，与 §17 的琥珀色横幅互补而不是互相取代。
+- ★ **分级用 `SCALERANK`，不用 `LABELRANK`**：后者把圣马力诺 / 摩纳哥 / 瓦都兹标成 0，
+  而伦敦是 5、布鲁塞尔是 8 —— 按它的数值分级，低缩会先丢伦敦、留下几个微型国家。
+  `SCALERANK` 里伦敦 / 巴黎 / 罗马是 0，柏林 / 马德里是 1，符合"低缩先画大城"的直觉。
+- ★ **城市名按帧做文字外接框碰撞避让**：按 `SCALERANK` 从高到低占位，
+  低级别只在剩余空隙补位。改之前 8 个省名上方堆了几十个字，改之后不再重叠。
+
+### 54.2 地名标注改成按比例尺分层（`src/render/labels.c`）
+
+- 显示层级：洲 / 国家 / 省 → 市 → 县 → 乡 → 村 → 街道 / 小区 → POI，
+  **比例尺越细，显示的级别越多**，≤1 km 时全部显示。不再靠单一 `kind_max_for_zoom()`
+  的阈值一刀切（那套在 z<6 只留 kind≤1，低缩几乎没字）。
+- 高级别先占避让格，低级别在剩余空隙补位；各级字号由本模块按 pt 缓存，
+  `app_shutdown` 统一释放。
+- 省名常量表**复用** `reference_map.c` 的 34 个省级行政区表（新增只读访问
+  `ref_prov_count()` / `ref_prov_get()`），不维护第二份省名表。
+
+### 54.3 sidecar 搜索索引（`scripts/search_index/` + `scripts/build_search_index.py`）
+
+- 产物 `products/search_index.db`：空间瓦片 / POI 分类 / 门牌 / 名称 trigram /
+  渲染与路由清单。**只读** `products/places_auto.db` 与已有图集清单，不改源数据。
+- **不塞进 `.nm`**：是否打包由用户决定，这里只保证"源数据变了就自动重建"；
+  `sync_maps.sh` 里构建失败保留旧索引并 WARN（不能把可用索引删成半截）。
+- 运行期接口：`SearchQueryOpts`（`category` + 瓦片过滤）、`SearchIndexInfo`（索引画像）。
+  `search_cli` 加 `--index-selftest` / `--index-info`，Qt 搜索面板据此显示索引能力提示。
+
+### 54.4 `.nm` 显示层异步化（`src/map/mapset.c`）
+
+- 首次交互（滚轮 / 缩放）后置 `async_display=1`：此后视口新进省的 `src_load_display`
+  不再在主线程同步解压，而是交给 `dmap_worker`；地图先出已就绪的省，其余后台逐个补齐。
+- **首帧 / 离屏审计仍走同步路径**（`async_display=0`），既有像素基线一行不变 ——
+  异步只影响交互期观感，不影响可复现的验收产物。
+
+### 54.5 比例尺与其他 UI
+
+- `units_fmt_short_int()`：比例尺专用的整数短距离（1100 m → "1 公里"，
+  550 m → "550 米"，1.9 km → "2 公里"）。**不动** `units_fmt_short`，
+  路线/其他短距离仍保留 1 位小数，避免既有判据失真。
+- 搜索浮层新增「逆地理」按钮；右栏「菜单」新增「备选方案」子菜单（算路后按
+  feasible 方案动态填充，带签名避免每帧重建）；设置菜单新增「地形底纹」开关。
+
+### 54.6 验收接入（`scripts/regress.sh`）
+
+新增 6 条用例：
+
+| 用例 | 判据 |
+|---|---|
+| `font_selftest` | `FONT SELFTEST PASS` |
+| `prefetch` | `PREFETCH-OK` |
+| `dl_test_removed` | **负向**：`--dl-test` 已随下载对话框迁到工作台，必须非 0 且打印 `DL-TEST-REMOVED`（旧实现打印 `dl_skipped` 后 return 0，是假绿） |
+| `search_index` | sidecar 自检 |
+| `search_index_info` | 索引清单 |
+| `terrain_chain` | 合成 `.hgt` → `gen_terrain` → `.terr` 的格式契约（真实 SRTM 依赖网络，不进回归） |
+
+浮层像素判据的 `--rect` 从 `6,6,96,44` 扩到 `6,6,180,44`（搜索浮层多了「逆地理」
+按钮，宽度从约 84 px 涨到约 146 px），`--fgrect` 仍是「搜索」文字区，只验前景不被稀释。
+
+### 54.7 待办（本轮没做）
+
+1. **sidecar 索引还没打包进 `.nm`**：单文件分发 / 换机器时仍需重跑
+   `build_search_index.py`，否则分类与瓦片过滤能力缺失（基础搜索不受影响）。
+2. **世界底图只有 Natural Earth 50m 一档**：按实测 z6.5 以下够用，再往上会显粗；
+   要覆盖更高缩放得引入 10m 档并做分级选择，不是简单换文件。
+3. **地形链路只验格式契约**：真实 SRTM 瓦片要联网下载，未进 `regress.sh`；
+   地形底纹的实际观感仍靠人工看图。
+4. **备选方案菜单只做展示与切换**：多方案的时间/里程对比排序还没接进菜单文案。
+

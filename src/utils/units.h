@@ -41,6 +41,11 @@ double units_speed_parts(double kmh, int system, const char **unit);
  * ★ 公制分支与改动前 map_canvas.cpp 的 "%.1f 公里" / "%.0f 米" 逐字节一致。 */
 void units_fmt_short(double meters, int system, int chinese, char *buf, size_t n);
 
+/* 整数值短距离（比例尺专用）：单位切换同 units_fmt_short，但大单位不保留小数。
+ * 例：1100 m → "1 公里"，550 m → "550 米"，1.9 km → "2 公里"。
+ * ★ 不改 units_fmt_short：路线/其他短距离仍保留 1 位小数，避免既有判据失真。 */
+void units_fmt_short_int(double meters, int system, int chinese, char *buf, size_t n);
+
 /* 大单位数值：路线/搜索结果里固定用 "%.1f km" 的句式。返回 km 或 mi 的数值，
  * unit 回填 "km" / "mi"。★ 公制时数值 = meters/1000，字符串与改动前完全相同，
  * 只是单位词从调用点的字面量搬到这里 —— 像素判据不失真。 */

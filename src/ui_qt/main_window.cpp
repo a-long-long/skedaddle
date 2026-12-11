@@ -5,6 +5,7 @@
 #include "utils/geo.h"    /* sk_sun_is_night：自动昼夜推算 */
 #include "utils/datum.h"   /* 坐标系（大地基准）：枚举与标签 */
 #include "utils/units.h"   /* 单位制：搜索结果/全程里程/覆盖提示的距离文本 */
+#include "utils/plat.h"    /* sk_now_ms：缩放按钮也进入短暂交互态 */
 /* ★ 分层门禁禁止 ui_qt → route / search：出行方式走 ui/window.h 的
    app_route_profile_* 门面；History / history_* 由 ui/window.h 转出。 */
 #include <QActionGroup>    /* 单选菜单组：不靠 setChecked 递归同步勾选态 */
@@ -389,6 +390,16 @@ void MainWindow::layoutOverlays()
         }
     }
 
+    /* --- 逆地理结果：贴在搜索浮层正下方（不参与布局） --- */
+    if (m_reverseLabel && !m_reverseLabel->isHidden() && m_searchOverlay) {
+        int cw = m_canvas->width();
+        m_reverseLabel->setMaximumWidth(qMax(160, cw - 2 * margin));
+        m_reverseLabel->adjustSize();
+        m_reverseLabel->move(margin,
+                             m_searchOverlay->y() + m_searchOverlay->height() + 6);
+        m_reverseLabel->raise();
+    }
+
     /* --- 无边框窗口拖动带：画布最顶端一条（透明，零可见像素） --- */
     if (m_winStrip) {
         int cw = m_canvas->width();
@@ -663,6 +674,7 @@ void MainWindow::tick()
     m_canvas->tick();                    /* 收割/推进/按需渲染 */
     applyExtSignal();                    /* 外部 NMEA 定位信号接入（每帧刷新 App 定位 + 天顶图卫星） */
     refreshSteps();
+    refreshAltMenu();                    /* 多方案结果 → 「备选方案」子菜单 */
 
     /* 浏览到已下载区域外 → 直接打开「下载地图」窗并预选（一次性，回到有图才
      * 复位；2026-11-13 起不再先弹说明框）。用 cov_checked 把关：首帧还没真正
@@ -820,6 +832,13 @@ void MainWindow::retranslateUi()
     if (m_menuBtn) m_menuBtn->setToolTip(trc("主菜单"));
     if (m_satBtn)  m_satBtn->setToolTip(trc("卫星天顶图（信号强弱 / 定位状态）"));
     if (m_extBtn)  m_extBtn->setToolTip(trc("外部信号（NMEA 定位接入）"));
+    if (m_revBtn) {
+        QString label = trc("逆地理");
+        m_revBtn->setText(label);
+        m_revBtn->setFixedWidth(m_revBtn->fontMetrics().horizontalAdvance(label) + 16);
+        m_revBtn->setToolTip(trc("逆地理编码（视口中心）"));
+    }
+    updateSearchHint();   /* 搜索框/按钮上的 sidecar 能力提示随语言刷新 */
     updateDatumTip();   /* 坐标网按钮提示随语言刷新 */
 
     /* 无边框窗口顶部拖动带（只有去掉系统标题栏时才存在） */
@@ -931,13 +950,17 @@ void MainWindow::handleKey(int key)
         cycleDayNight();
         break;
     case Qt::Key_Equal: case Qt::Key_Plus:
-        mv_zoom_at(&m_a->view, 0.5, m_a->view.w / 2, m_a->view.h / 2);
+        mv_zoom_at(&m_a->view, 1.0, m_a->view.w / 2, m_a->view.h / 2);
         mv_clamp_zoom(&m_a->view, 3.0, 19.0);
+        m_a->interacting = 1;
+        m_a->interact_until_ms = sk_now_ms() + 200;
         m_a->need_redraw = 1;
         break;
     case Qt::Key_Minus:
-        mv_zoom_at(&m_a->view, -0.5, m_a->view.w / 2, m_a->view.h / 2);
+        mv_zoom_at(&m_a->view, -1.0, m_a->view.w / 2, m_a->view.h / 2);
         mv_clamp_zoom(&m_a->view, 3.0, 19.0);
+        m_a->interacting = 1;
+        m_a->interact_until_ms = sk_now_ms() + 200;
         m_a->need_redraw = 1;
         break;
     case Qt::Key_C:

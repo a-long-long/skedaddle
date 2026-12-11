@@ -74,6 +74,7 @@ typedef struct {
     int        active;
     char       text[64];
     char       editing[64];
+    char       reverse[256];    /* 最近一次逆地理结果（视口中心/车头） */
     SearchHit  hits[16];
     int        n_hits, sel;
     uint64_t   elapsed_ms;
@@ -345,6 +346,10 @@ void app_ovl_alpha_set(App *a, SkOverlay id, int pct);
 void app_ovl_alpha_reset(App *a);
 void app_persist_settings(App *a);
 
+/* 地形底纹开关（.terr 栅格）。没有加载到 terrain 时仍可切换，只是画面无变化；
+ * Qt「设置」菜单用这条与 C 核心状态保持单一入口。 */
+void app_set_show_terrain(App *a, int on);
+
 /* 出行方式档位（2026-11-12）：Qt 前端通过这两个门面拿档位数与钳制，
  * 不必直接 include route/profile.h —— check_layers.sh 明确禁止 ui_qt → route。
  * profile 的枚举、速度策略等实现细节仍只属于 route 层。 */
@@ -400,6 +405,14 @@ void app_search_move(App *a, int dir);        /* ↑↓ 选择 */
 void app_search_commit(App *a);               /* Enter：定位 + 设为起/终点 */
 /* 同步搜一次（--q 用，没有窗口也行）。返回命中条数。 */
 int  app_search_query(App *a, const char *q);
+
+/* 对当前关注点（模拟导航时=车头，否则=视口中心）做一次逆地理编码。
+ * 结果写入 a->su.reverse；返回 0 成功、1 附近无地址要素、-1 不可用。 */
+int  app_reverse_here(App *a);
+
+/* sidecar 索引能力提示：成功挂载时写入表画像并返回 1；否则写“基础搜索”
+ * 并返回 0。供 Qt 搜索框/菜单显示，避免 GUI 与 CLI 的能力口径漂移。 */
+int  app_index_hint(const App *a, char *out, size_t cap);
 
 /* 同步算一次路线（供离屏审计无人值守验证：没有窗口、没有主循环）。
    返回 0 成功。 */

@@ -42,6 +42,9 @@ void MainWindow::clearMenus()
 {
     m_datumActs.clear();
     m_gridTypeActs.clear();
+    m_altActs.clear();
+    m_altSig = -1;
+    m_altsMenu = nullptr;
     if (m_gridCtx) { delete m_gridCtx; m_gridCtx = nullptr; m_gridShowAct = nullptr; }
     if (m_menuMain) {
         menuBar()->removeAction(m_menuMain->menuAction());
@@ -75,6 +78,11 @@ void MainWindow::buildMenus()
            [this]() { app_nav_clear(m_a); m_a->need_redraw = 1; });
     addAct(m_menuMain, trc("缩放到路线"), QKeySequence(Qt::Key_F), this,
            [this]() { app_nav_fit(m_a); m_a->need_redraw = 1; });
+    /* 多方案：C 核心算 4 条（最快/最短/避收费/避非铺装），Qt 前端此前没有
+     * 入口（C 自绘的备选方案面板在 qt_ui=1 时被跳过）。这里做成动态子菜单，
+     * 算路完成后由 refreshAltMenu() 填充。 */
+    m_altsMenu = m_menuMain->addMenu(trc("备选方案"));
+    m_altSig = -1;
     addAct(m_menuMain, trc("跟随车头"), QKeySequence(Qt::Key_T), this,
            [this]() { app_nav_sim_follow(m_a); });
     addAct(m_menuMain, trc("地图加工…"), QKeySequence(), this,
@@ -204,6 +212,18 @@ void MainWindow::buildMenus()
             m_a->need_redraw = 1;
         });
         m_contourAct = act;
+    }
+    /* 地形底纹：.terr 栅格由 gen_terrain 生成，数据存在时 app_init 自动加载。
+     * 以前只能默认全开/全关，用户没有开关；这里补上与 C 核心的单一入口。 */
+    {
+        QAction *act = mset->addAction(trc("地形底纹"));
+        act->setCheckable(true);
+        act->setChecked(m_a->show_terrain);
+        act->setToolTip(trc("显示 hillshade/slope 地形底纹（没有地形数据时无变化）"));
+        connect(act, &QAction::triggered, this, [this, act]() {
+            app_set_show_terrain(m_a, act->isChecked() ? 1 : 0);
+        });
+        m_terrainAct = act;
     }
     mset->addSeparator();
     /* 昼夜模式：白天(手动) / 夜间(手动) / 自动(日出日落) 三态。
@@ -370,9 +390,58 @@ void MainWindow::buildMenus()
     mdatum->setStyleSheet(kMenuQss);
     mgpx->setStyleSheet(kMenuQss);
     mset->setStyleSheet(kMenuQss);
+    if (m_altsMenu) m_altsMenu->setStyleSheet(kMenuQss);
 
     /* 启动时按当前 mode 同步一次昼夜勾选态（自动模式按真实视口算初始昼/夜）。 */
     applyDayNight();
+    refreshAltMenu();
+}
+
+void MainWindow::refreshAltMenu()
+{
+    if (!m_altsMenu) return;
+    int feasible = 0;
+    if (m_a->have_alts) {
+        for (int k = 0; k < m_a->ralts.n; k++)
+            if (m_a->ralts.err[k] == 0) feasible++;
+    }
+    /* 签名只包含“菜单内容会变”的量；选中项变化只同步勾选态，不重建菜单
+     * （在 QAction::triggered 里 delete 自己会让 Qt 崩）。 */
+    int sig = feasible * 1000 + (m_a->ralts.n & 0xff) * 10
+              + (m_a->have_rr ? (int)(m_a->rr.n & 0xf) : 0);
+    if (sig == m_altSig) {
+        for (int i = 0; i < m_altActs.size(); i++)
+            m_altActs[i]->setChecked(m_altActs[i]->data().toInt() == m_a->sel_alt);
+        return;
+    }
+    m_altSig = sig;
+    m_altsMenu->clear();
+    m_altActs.clear();
+    if (!m_a->have_alts || feasible == 0) {
+        QAction *none = m_altsMenu->addAction(trc("（暂无，先算一条路线）"));
+        none->setEnabled(false);
+        return;
+    }
+    for (int k = 0; k < m_a->ralts.n; k++) {
+        if (m_a->ralts.err[k] != 0) continue;
+        const char *u = "km";
+        double v = units_big_parts(m_a->ralts.total_m[k], units_get_system(), &u);
+        QString text = QString::fromUtf8(m_a->ralts.tag[k])
+            + QStringLiteral("  ")
+            + QString::asprintf("%.1f %s · %.0f 分", v, u,
+                                m_a->ralts.total_s[k] / 60.0);
+        QAction *act = m_altsMenu->addAction(text);
+        act->setCheckable(true);
+        act->setData(k);
+        act->setChecked(k == m_a->sel_alt);
+        connect(act, &QAction::triggered, this, [this, k]() {
+            app_nav_select_alt(m_a, k);
+            for (int i = 0; i < m_altActs.size(); i++)
+                m_altActs[i]->setChecked(m_altActs[i]->data().toInt() == k);
+            m_a->need_redraw = 1;
+        });
+        m_altActs.append(act);
+    }
 }
 
 /* ---------------- 坐标网 / 坐标系 ---------------- */

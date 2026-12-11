@@ -10,6 +10,7 @@
 #include "render/band.h"
 #include "render/paint_terrain.h"
 #include "render/reference_map.h"
+#include "render/world_basemap.h"
 #include "render/navdraw.h"
 #include "ui/chrome.h"
 #include "render/trackdraw.h"
@@ -134,6 +135,12 @@ int app_init(App *a, const char *graph_dir, int w, int h,
     if (keep_maps && *keep_maps) a->ms.keep_loaded = atoi(keep_maps) != 0;
     mapset_totals(&a->ms, &a->total_nodes, &a->total_edges);
 
+    /* 世界底图（可选层）：按 --graph 的根目录向上推出 products/world_basemap.bin。
+     * 必须在这里按 graph_dir 推导，不能等到首次绘制时用 cwd 相对路径——
+     * 双击 exe 启动时 cwd 是 exe 目录，相对路径必然找不到。
+     * 文件缺失不报错：底图只是"没有省数据时的位置参照"，没有它地图照常可用。 */
+    world_basemap_locate(graph_dir);
+
     /* 地形栅格（.terr）：从图集根目录下的 terrain/ 子目录加载。
      * 该目录不存在或为空时，terrain=NULL、show_terrain 不生效——
      * 没有地形瓦片的用户零负担（paint_terrain 对 NULL 直接返回）。 */
@@ -145,7 +152,10 @@ int app_init(App *a, const char *graph_dir, int w, int h,
         TerrainSet *ts = (TerrainSet *)malloc(sizeof(TerrainSet));
         if (ts && terrain_load_dir(ts, tdir) == 0 && ts->ntiles > 0) {
             a->terrain = ts;
-            a->show_terrain = 1;
+            /* show_terrain 是隐藏持久化键：故意不进 SETTINGS_SCHEMA，
+             * 避免给 C 自绘设置面板再加一行（面板按行数自适应，行数越多越挤）。
+             * Qt「设置 → 地形底纹」是唯一用户入口。 */
+            a->show_terrain = settings_get_bool(a->cfg, "show_terrain", 1);
             fprintf(stderr, "地形栅格: 从 %s 加载 %d 张瓦片\n", tdir, ts->ntiles);
         } else {
             free(ts);
@@ -239,9 +249,18 @@ int app_init(App *a, const char *graph_dir, int w, int h,
             if (lrc == 0) a->has_places = 1;
             a->places.poi_source = a->poi_source;
             a->sdb = search_open_mem(emb, emb_len);
+            /* 内嵌地名库本身没有 sidecar 连接；仍按 SKEDADDLE_PLACES 推导
+               同目录的 search_index.db，让分类/瓦片过滤在内嵌分发下也可用。 */
+            if (a->sdb) {
+                char ipath[1024];
+                const char *ip = search_index_path_for_db(places, ipath, sizeof(ipath));
+                if (ip && search_add_index(a->sdb, ip) == 0)
+                    fprintf(stderr, "提示: 已挂接 sidecar 索引 %s\n", ip);
+            }
             fprintf(stderr, "提示: 地名库 sidecar 缺失，改用 .nm 内嵌库（%u 字节，"
                             "标注=%s 搜索=%s）\n", emb_len,
-                    lrc == 0 ? "开" : "关", a->sdb ? "开" : "关");
+                            lrc == 0 ? "开" : "关", a->sdb ? "开" : "关");
+
         } else {
             fprintf(stderr, "提示: 地名库 %s 缺失且 .nm 无内嵌库，无地名标注/搜索\n",
                     places);
@@ -544,6 +563,8 @@ void app_apply_settings(App *a)
     a->places.poi_source = a->poi_source;   /* 切来源即失效缓存（cached_poi_source） */
     a->show_labels  = settings_get_bool(a->cfg, "show_labels", 1);
     a->show_contours = settings_get_bool(a->cfg, "show_contours", 1);
+    a->show_terrain  = a->terrain
+                       ? settings_get_bool(a->cfg, "show_terrain", 1) : 0;
     a->voice_on     = settings_get_bool(a->cfg, "voice_on", 1);
     a->grid_subdiv   = settings_get_bool(a->cfg, "grid_subdiv", 0);
     a->mode         = settings_get_int(a->cfg, "mode", 0);
@@ -591,6 +612,7 @@ void app_persist_settings(App *a)
     settings_set_int(a->cfg,  "poi_source",  a->poi_source);
     settings_set_bool(a->cfg, "show_labels", a->show_labels);
     settings_set_bool(a->cfg, "show_contours", a->show_contours);
+    settings_set_bool(a->cfg, "show_terrain",  a->show_terrain);
     settings_set_bool(a->cfg, "voice_on",    a->voice_on);
     settings_set_bool(a->cfg, "grid_subdiv", a->grid_subdiv);
     settings_set_int(a->cfg,  "mode",        a->mode);
@@ -1059,20 +1081,110 @@ void app_nav_toggle_panel(App *a)
  * 排序中心用当前视口中心：搜"中关村"时人想看的是**眼前**的中关村，
  * 不是山东那个同名村（库里真有，378 km 外）。 */
 
+/* 搜索框里的轻量过滤前缀：
+ *   cat:医疗 医院          —— sidecar 分类过滤（中英文别名都在 sidecar 表里）
+ *   tile:13489,6208 医院  —— Z14 瓦片过滤（0,0 也是合法瓦片）
+ * 前缀可以组合，剩余部分才是关键词。普通输入完全不受影响。 */
+static void app_parse_search_prefix(const char *q, char *kw, size_t kw_cap,
+                                    char *cat, size_t cat_cap,
+                                    SearchQueryOpts *opts)
+{
+    const char *p = q ? q : "";
+    cat[0] = '\0';
+    int tx = 0, ty = 0, have_tile = 0;
+
+    for (;;) {
+        while (*p == ' ' || *p == '\t') p++;
+        if (strncmp(p, "cat:", 4) == 0) {
+            p += 4;
+            const char *s = p;
+            while (*p && *p != ' ' && *p != '\t') p++;
+            size_t n = (size_t)(p - s);
+            if (n >= cat_cap) n = cat_cap - 1;
+            memcpy(cat, s, n); cat[n] = '\0';
+            continue;
+        }
+        if (strncmp(p, "tile:", 5) == 0) {
+            p += 5;
+            const char *s = p;
+            while (*p && *p != ' ' && *p != '\t') p++;
+            char buf[64];
+            size_t n = (size_t)(p - s);
+            if (n >= sizeof(buf)) n = sizeof(buf) - 1;
+            memcpy(buf, s, n); buf[n] = '\0';
+            char *comma = strchr(buf, ',');
+            if (comma && *buf && comma[1]) {
+                *comma = '\0';
+                tx = atoi(buf); ty = atoi(comma + 1);
+                have_tile = 1;
+            }
+            continue;
+        }
+        break;
+    }
+
+    snprintf(kw, kw_cap, "%s", p);
+    if (cat[0]) opts->category = cat;
+    if (have_tile) { opts->have_tile = 1; opts->tile_x = tx; opts->tile_y = ty; }
+}
+
 int app_search_query(App *a, const char *q)
 {
     if (!a->sdb) return 0;
     memset(a->su.hits, 0, sizeof(a->su.hits));
+
+    char kw[256];
+    char cat[64];
+    SearchQueryOpts opts = { 0 };
+    app_parse_search_prefix(q, kw, sizeof(kw), cat, sizeof(cat), &opts);
+
+    int filtered = opts.category || opts.have_tile;
     int n = 0;
-    search_query(a->sdb, q, 1, a->view.lat, a->view.lon, 0, 0,
-                 (int)(sizeof(a->su.hits) / sizeof(a->su.hits[0])),
-                 a->su.hits,
-                 (int)(sizeof(a->su.hits) / sizeof(a->su.hits[0])),
-                 &n, &a->su.elapsed_ms);
+    search_query_ex(a->sdb, kw, filtered ? &opts : NULL, 1,
+                    a->view.lat, a->view.lon, 0, 0,
+                    (int)(sizeof(a->su.hits) / sizeof(a->su.hits[0])),
+                    a->su.hits,
+                    (int)(sizeof(a->su.hits) / sizeof(a->su.hits[0])),
+                    &n, &a->su.elapsed_ms);
     a->su.n_hits = n;
     if (a->su.sel >= n) a->su.sel = n > 0 ? n - 1 : 0;
     if (a->su.sel < 0) a->su.sel = 0;
     return n;
+}
+
+int app_reverse_here(App *a)
+{
+    if (!a || !a->sdb) return -1;
+    double lat = 0.0, lon = 0.0;
+    app_focus_point(a, &lat, &lon);
+    a->su.reverse[0] = '\0';
+    int rc = search_reverse(a->sdb, lat, lon, 3000.0,
+                            a->su.reverse, sizeof(a->su.reverse));
+    if (rc != 0) a->su.reverse[0] = '\0';
+    a->need_redraw = 1;
+    return rc;
+}
+
+int app_index_hint(const App *a, char *out, size_t cap)
+{
+    if (!out || cap == 0) return 0;
+    SearchIndexInfo info;
+    memset(&info, 0, sizeof(info));
+    if (!a || !a->sdb || search_index_info(a->sdb, &info) != 0 || !info.attached) {
+        snprintf(out, cap, "基础搜索（sidecar 未挂载）");
+        return 0;
+    }
+    snprintf(out, cap,
+             "索引 %d 条 · 瓦片 Z%d · 分类 %d · 别名 %d",
+             info.feature_count, info.tile_z, info.category_count, info.alias_count);
+    return 1;
+}
+
+void app_set_show_terrain(App *a, int on)
+{
+    if (!a) return;
+    a->show_terrain = on ? 1 : 0;
+    a->need_redraw = 1;
 }
 
 void app_search_open(App *a)
@@ -1663,9 +1775,19 @@ static void paint_frame(Raster *rs, App *a, PaintStats *st)
      *   要的是"整个视口有没有任何路网数据可画"——后者才是真·无图区。hits==0
      *   就是这个判据（它统计的正是会进入下面省循环画数据的省数）。
      *
-     *   画在背景之后、省数据之前：它是"底"，有真实路网时 hits>0 就不画。 */
-    if (hits == 0)
-        paint_reference_map(rs, &a->view, a->font);
+     *   画在背景之后、省数据之前：它是"底"，有真实路网时 hits>0 就不画那层
+     *   "省界 + 省会点"——那是给"完全无图区"用的位置示意，叠在真实路网之上
+     *   只会显得脏。
+     *
+     * ★ 但世界底图（陆地/国界/城市）不一样：z<=6.5 的大范围视图里，8 个省
+     *   只是中间几个小点，背景仍然是一大片空白。所以这一档即使 hits>0 也画，
+     *   否则"缩到全世界"看到的就是一张近乎全白的图——那正是这次要修的问题。
+     *   精度也吃得消：z6.5 时 1 px ≈ 1.5 km，50m 海岸线的误差在 1~2 km 量级。 */
+    if (hits == 0) {
+        paint_reference_map(rs, &a->view, a->font, a->show_labels);
+    } else if (a->view.zoom <= 6.5) {
+        world_basemap_paint(rs, &a->view, a->font, a->show_labels);
+    }
 
     /* 分阶段遍历所有省：面 → 路 → 线 → 标注。如果按省整段画完，
        省 A 的铁路会压在省 B 的路上面，层级就乱了。 */

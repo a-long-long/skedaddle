@@ -200,6 +200,7 @@ set(RENDER_SRCS
     src/render/font.c
     src/render/labels.c
     src/render/reference_map.c
+    src/render/world_basemap.c
     src/render/trackdraw.c)
 set(UI_SRCS
     src/ui/window.c
