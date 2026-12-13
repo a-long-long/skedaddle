@@ -76,6 +76,12 @@ typedef struct {
      * has_tiles_probe=0 时所有判定退回 bbox（旧行为）。 */
     NMBinFile tiles_probe;
     int       has_tiles_probe;
+    /* 自适应 tile（2026-12-13）：从 tiles.bin 扫描实际有边数据的 tile，
+     * 计算出有数据范围的外接矩形（e7）。用这个代替省地理 bbox 做相交判定，
+     * 避免省界山区/海域的空 tile 区域被误判为"盖到了"。
+     * data_bbox_valid=0 时退回 s->bbox（旧行为）。 */
+    int32_t   data_bbox[4];
+    int       data_bbox_valid;
     int       loaded;       /* 兼容旧判断 = display_loaded || routing_loaded。
                              * 新代码请用下面两个细分标志：
                              * - display_loaded：浏览渲染所需的 nodes/edges/
@@ -166,19 +172,21 @@ typedef struct {
     int32_t view_last[4];
 
     /* ---- 后台解码线程（避免同步解码阻塞渲染 0.6~4.4s）----
-     * 单一 worker 串行解码；主线程每帧 publish 已完成的结果、并 dispatch 新任务。
-     * 所有字段都受 dmap_mtx 保护（job_prov / job_done / job_*）。 */
+     * 双 worker 并行解码（2026-12-13）；主线程每帧 publish 已完成的结果、
+     * 并 dispatch 新任务。所有字段都受 dmap_mtx 保护。 */
+#define MS_WORKER_CAP 2
     SkMutex  *dmap_mtx;         /* 保护下面的任务槽；NULL 则退回同步解码 */
     volatile int dmap_quit;     /* 置 1 让 worker 退出；解码钩子跨线程无锁读 */
     int       dmap_stopped;     /* worker 已退出（free 时等待） */
     int       dmap_worker_started;
-    int       job_prov;         /* 正在解码的省下标；-1 = 空闲 */
-    int       job_done;         /* 有结果待发布 */
-    int       job_done_prov;    /* 待发布结果属于哪个省 */
-    int       job_ok;           /* 1 成功 / 0 失败 */
-    int       job_kind;         /* 0=空闲 1=PBF 2=.nm 显示层（见 mapset.c） */
-    PbfMap    job_result;       /* PBF 解码产物（malloc 缓冲），发布时移交 src */
-    MapSrc    job_nm;           /* .nm 显示层产物（nodes/edges/np/tiles） */
+    /* 双槽位：每个 worker 独立消费一个槽位 */
+    int       job_prov[MS_WORKER_CAP];      /* 正在解码的省下标；-1 = 空闲 */
+    int       job_done[MS_WORKER_CAP];      /* 有结果待发布 */
+    int       job_done_prov[MS_WORKER_CAP]; /* 待发布结果属于哪个省 */
+    int       job_ok[MS_WORKER_CAP];        /* 1 成功 / 0 失败 */
+    int       job_kind[MS_WORKER_CAP];      /* 0=空闲 1=PBF 2=.nm 显示层 */
+    PbfMap    job_result[MS_WORKER_CAP];     /* PBF 解码产物 */
+    MapSrc    job_nm[MS_WORKER_CAP];         /* .nm 显示层产物 */
     /* .nm 显示层异步化（2026-12-11）：首次交互（滚轮/缩放）后置 1。
      * 此后视口新进省的 src_load_display 不再在主线程同步解压，而是交给
      * dmap_worker；地图先出已就绪的省，其余省在后台逐个补齐。
@@ -193,6 +201,23 @@ typedef struct {
      * （回落 sidecar products/places_auto.db）。归 mapset_free 释放。 */
     uint8_t  *addr_img;
     uint32_t  addr_img_len;
+
+    /* ---- 轨迹感知预取（2026-12-13）----
+     * 记录最近 N 帧视口中心（e7）+ 时间戳，拟合速度向量，
+     * 按速度动态调整前方预取距离——速度越快，前方预取越远。
+     * 无轨迹（静止/首帧）时退回静态 ahead=1.0。 */
+#define MS_TRAJ_CAP 16
+    int32_t   traj_latlon[MS_TRAJ_CAP * 2];  /* [lat0,lon0, lat1,lon1, ...] e7 */
+    uint64_t  traj_ms[MS_TRAJ_CAP];           /* 每帧时间戳 */
+    int       traj_n;                          /* 有效帧数（环形） */
+    int       traj_head;                       /* 环形写指针 */
+
+    /* ---- 沿路线预取（2026-12-13）----
+     * 调用方设置当前路线的采样点（每隔 N km 一个），
+     * set_view_prefetch 时把这些点的 bbox 合并进展开视口。 */
+#define MS_ROUTE_SAMPLES 32
+    int32_t   route_samp[MS_ROUTE_SAMPLES * 2];  /* [lat,lon] e7 */
+    int       route_n;                             /* 有效采样点数 */
 } MapSet;
 
 /* graph_dir 可以是单个省目录（含 nodes.bin），也可以是父目录
@@ -240,6 +265,10 @@ void mapset_set_view_prefetch(MapSet *ms, const int32_t vb[4],
  * 自检工具可以直接测"前方边距确实比后方大"，不用起图集。 */
 void mapset_prefetch_bbox(const int32_t vb[4], const MapPrefetch *pf,
                           int32_t out[4]);
+
+/* 设置沿路线预取的采样点（e7 坐标数组，n ≤ MS_ROUTE_SAMPLES）。
+ * 传 n=0 清除。set_view_prefetch 会把这些点的 bbox 合并进展开视口。 */
+void mapset_set_route_samples(MapSet *ms, const int32_t *latlon, int n);
 
 /* 按省下标确保该省显示层已加载（浏览/coverage 只需要 nodes/edges/tiles/
  * edgelist/names，不需要 rev/restrictions/lanes）。交互期不触发同步加载。 */

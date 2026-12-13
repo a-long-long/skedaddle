@@ -67,7 +67,7 @@ WorkbenchWindow::WorkbenchWindow(QWidget *parent)
         info->setPlainText(tr(
             "地图下载（Geofabrik 区域树 + aria2c 多连接分块下载）\n\n"
             "点下方按钮打开下载窗。下载完成后文件会落到 sources/ 目录，\n"
-            "然后到「PBF 转 NMBin」Tab 进行转换。"));
+            "然后到「PBF 转 .nm」Tab 一步转换为 .nm 单文件。"));
         auto *btn = new QPushButton(tr("打开下载地图窗…"), page);
         connect(btn, &QPushButton::clicked, this, [this]() {
             if (!m_dlDlg) {
@@ -82,14 +82,15 @@ WorkbenchWindow::WorkbenchWindow(QWidget *parent)
         m_tabs->addTab(page, tr("① 下载 PBF"));
     }
 
-    /* ====== Tab ②：PBF 转 NMBin ====== */
+    /* ====== Tab ②：PBF 直接转 .nm（一步到位） ====== */
     {
         auto *page = new QWidget;
         auto *lay = new QVBoxLayout(page);
 
-        auto *hint = new QLabel(tr("扫描 sources/ 目录下的 .osm.pbf 文件，调 graph_extract.exe 转换。"), page);
+        auto *hint = new QLabel(tr("扫描 sources/ 目录下的 .osm.pbf 文件，多选后一步转换为 .nm 单文件（跳过中间目录格式）。"), page);
         m_pbfList = new QListWidget(page);
-        m_convertBtn = new QPushButton(tr("转换选中的 PBF → NMBin"), page);
+        m_pbfList->setSelectionMode(QAbstractItemView::MultiSelection);   /* 多选批量转换 */
+        m_convertBtn = new QPushButton(tr("转换选中的 PBF → .nm"), page);
         m_convertLog = new QTextEdit(page);
         m_convertLog->setReadOnly(true);
         m_convertLog->setMaximumHeight(200);
@@ -107,7 +108,7 @@ WorkbenchWindow::WorkbenchWindow(QWidget *parent)
         lay->addWidget(m_pbfList, 1);
         lay->addWidget(m_convertBtn);
         lay->addWidget(m_convertLog);
-        m_tabs->addTab(page, tr("② PBF 转 NMBin"));
+        m_tabs->addTab(page, tr("② PBF 转 .nm"));
     }
 
     /* ====== Tab ③：生成等高线 ====== */
@@ -163,37 +164,6 @@ WorkbenchWindow::WorkbenchWindow(QWidget *parent)
         m_tabs->addTab(page, tr("④ 生成地形栅格"));
     }
 
-    /* ====== Tab ⑤：打包成 .nm ====== */
-    {
-        auto *page = new QWidget;
-        auto *lay = new QVBoxLayout(page);
-
-        auto *hint = new QLabel(tr(
-            "把已加工的省目录打包成单文件 .nm：\n"
-            "routing 不压缩（热数据），disp tile zstd 压缩，bbox 写入 header。\n"
-            "输出到 products/maps/<省>.nm。"), page);
-        m_packList = new QListWidget(page);
-        m_packBtn  = new QPushButton(tr("打包选中省 → .nm"), page);
-        m_packLog  = new QTextEdit(page);
-        m_packLog->setReadOnly(true);
-        m_packLog->setMaximumHeight(200);
-
-        auto *row = new QHBoxLayout;
-        auto *refreshBtn = new QPushButton(tr("刷新列表"), page);
-        connect(refreshBtn, &QPushButton::clicked, this, &WorkbenchWindow::refreshGraphList);
-        row->addWidget(refreshBtn);
-        row->addStretch();
-
-        connect(m_packBtn, &QPushButton::clicked, this, &WorkbenchWindow::onPackClicked);
-
-        lay->addWidget(hint);
-        lay->addLayout(row);
-        lay->addWidget(m_packList, 1);
-        lay->addWidget(m_packBtn);
-        lay->addWidget(m_packLog);
-        m_tabs->addTab(page, tr("⑤ 打包成 .nm"));
-    }
-
     /* 启动时扫一遍列表 */
     refreshPbfList();
     refreshGraphList();
@@ -234,7 +204,6 @@ void WorkbenchWindow::refreshPbfList()
 void WorkbenchWindow::refreshGraphList()
 {
     m_graphList->clear();
-    if (m_packList) m_packList->clear();
     QDir dir(m_graphRoot);
     if (!dir.exists()) {
         m_contoursLog->append(tr("⚠ products/graph/ 目录不存在：%1").arg(m_graphRoot));
@@ -243,7 +212,6 @@ void WorkbenchWindow::refreshGraphList()
     const auto subdirs = dir.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
     for (const QString &d : subdirs) {
         m_graphList->addItem(d);
-        if (m_packList) m_packList->addItem(d);
     }
     m_contoursLog->append(tr("已扫描 products/graph/，发现 %1 个省目录").arg(subdirs.size()));
 }
@@ -298,55 +266,86 @@ void WorkbenchWindow::runCli(QProcess **proc, QPushButton *btn, QTextEdit *log,
 }
 
 /* ---------------------------------------------------------------------------
- * Tab ②：PBF 转 NMBin
- *   调 build_rel/skedaddle_graph_extract.exe --out=<省目录> <pbf>
- *   省名 = pbf 文件名去掉 -latest.osm.pbf / .osm.pbf 后缀
- *
- *   转换成功后自动触发 Tab ③ 的三步流水线（SRTM→等高线→地形栅格），
- *   bbox 从刚生成的 manifest.txt 自动读取——实现"下载 pbf → 一键全生产"。
+ * Tab ②：PBF 直接转 .nm（一步到位，多选批量）
+ *   逐个处理选中的 PBF：
+ *     Step 1: graph_extract.exe --out=<临时目录> <pbf>
+ *     Step 2: nm_pack.exe --in=<临时目录> --out=products/maps/<省>.nm
+ *     Step 3: 清理临时目录
  * ------------------------------------------------------------------------- */
 void WorkbenchWindow::onConvertClicked()
 {
-    auto *item = m_pbfList->currentItem();
-    if (!item) {
-        QMessageBox::warning(this, tr("未选中"), tr("请先在列表里选中一个 .osm.pbf 文件"));
+    auto items = m_pbfList->selectedItems();
+    if (items.isEmpty()) {
+        QMessageBox::warning(this, tr("未选中"), tr("请先在列表里选中一个或多个 .osm.pbf 文件"));
         return;
     }
-    const QString pbfName = item->text();
+
+    QStringList pbfNames;
+    for (auto *item : items) pbfNames << item->text();
+
+    m_convertLog->append(tr("选中 %1 个 PBF 文件，开始批量转换…").arg(pbfNames.size()));
+    m_convertLog->append(QString());
+
+    convertNextPbf(pbfNames, 0);
+}
+
+void WorkbenchWindow::convertNextPbf(const QStringList &pbfNames, int idx)
+{
+    if (idx >= pbfNames.size()) {
+        m_convertLog->append(QString());
+        m_convertLog->append(tr("✓ 全部 %1 个 PBF 转换完成").arg(pbfNames.size()));
+        m_convertLog->append(QString());
+        return;
+    }
+
+    const QString pbfName = pbfNames[idx];
     const QString pbfPath = m_sources + "/" + pbfName;
 
-    /* 省名：去 -latest.osm.pbf / .osm.pbf */
     QString province = pbfName;
     province.replace("-latest.osm.pbf", "").replace(".osm.pbf", "");
-    const QString outDir = m_graphRoot + "/" + province;
+    const QString tmpDir = m_graphRoot + "/" + province + ".tmp";
+    const QString nmOutDir = m_repo + "/products/maps";
+    const QString nmPath = nmOutDir + "/" + province + "-latest.nm";
 
-    QDir().mkpath(outDir);
+    QDir().mkpath(nmOutDir);
 
-    const QString prog = m_repo + "/build_rel/skedaddle_graph_extract.exe";
-    QStringList args;
-    args << "--out=" + outDir << pbfPath;
+    m_convertLog->append(tr("[%1/%2] 处理：%3").arg(idx + 1).arg(pbfNames.size()).arg(pbfName));
 
-    /* 转换成功 → 刷新省列表 → 自动触发流水线 */
-    runCli(&m_convertProc, m_convertBtn, m_convertLog, prog, args, m_repo,
-           [this, outDir, province](bool ok) {
+    const QString extractProg = m_repo + "/build_rel/skedaddle_graph_extract.exe";
+    QStringList extractArgs;
+    extractArgs << "--out=" + tmpDir << pbfPath;
+
+    runCli(&m_convertProc, m_convertBtn, m_convertLog, extractProg, extractArgs, m_repo,
+           [this, pbfNames, idx, tmpDir, nmOutDir, nmPath, province](bool ok) {
         if (!ok) {
-            m_convertLog->append(tr("✗ 转换失败，流水线未触发"));
+            m_convertLog->append(tr("✗ 提取失败，跳过 %1").arg(province));
+            m_convertLog->append(QString());
+            convertNextPbf(pbfNames, idx + 1);
             return;
         }
-        m_convertLog->append(tr("✓ 转换完成，刷新省列表并自动进入下一步"));
-        refreshGraphList();
 
-        /* 从刚生成的 manifest 读 bbox */
-        const QString bbox = readBboxFromManifest(outDir);
-        if (bbox.isEmpty()) {
-            m_convertLog->append(tr("⚠ manifest 里没有 bbox，跳过自动流水线（请到 Tab ③ 手动触发）"));
-            return;
-        }
-        m_convertLog->append(tr("已从 manifest 读取 bbox：%1，启动流水线").arg(bbox));
+        const QString packProg = m_repo + "/build_rel/skedaddle_nm_pack.exe";
+        QStringList packArgs;
+        packArgs << "--in=" + tmpDir;
+        packArgs << "--out=" + nmPath;
+        packArgs << "--verify";
 
-        /* 切到 Tab ③ 让用户看到日志，并启动流水线 */
-        m_tabs->setCurrentIndex(2);   /* Tab ③ = index 2 */
-        runContoursPipeline(province, bbox);
+        const QString placesDb = m_repo + "/products/places_auto.db";
+        if (QFile::exists(placesDb))
+            packArgs << "--places=" + placesDb;
+
+        runCli(&m_convertProc, m_convertBtn, m_convertLog, packProg, packArgs, m_repo,
+               [this, pbfNames, idx, tmpDir, nmPath, province](bool packOk) {
+            QDir(tmpDir).removeRecursively();
+
+            if (!packOk) {
+                m_convertLog->append(tr("✗ 打包失败，跳过 %1").arg(province));
+            } else {
+                m_convertLog->append(tr("✓ 完成：%1 → %2").arg(province).arg(nmPath));
+            }
+            m_convertLog->append(QString());
+            convertNextPbf(pbfNames, idx + 1);
+        });
     });
 }
 
@@ -509,42 +508,5 @@ void WorkbenchWindow::onTerrainClicked()
 }
 
 /* ---------------------------------------------------------------------------
- * Tab ⑤：打包成 .nm
- *   调 build_rel/skedaddle_nm_pack.exe --in=<省目录> --out=products/maps/<省>.nm
+ * Tab ③：生成等高线
  * ------------------------------------------------------------------------- */
-void WorkbenchWindow::onPackClicked()
-{
-    auto *item = m_packList->currentItem();
-    if (!item) {
-        QMessageBox::warning(this, tr("未选中"), tr("请先在列表里选中一个省目录"));
-        return;
-    }
-    const QString province = item->text();
-    const QString inDir    = m_graphRoot + "/" + province;
-
-    QDir mapsDir(m_repo + "/products/maps");
-    if (!mapsDir.exists()) mapsDir.mkpath(".");
-    const QString outFile = mapsDir.absolutePath() + "/" + province + ".nm";
-
-    const QString prog = m_repo + "/build_rel/skedaddle_nm_pack.exe";
-    QStringList args;
-    args << "--in=" + inDir << "--out=" + outFile;
-
-    /* 自动带全国地名库（--places）——如果存在就抽 bbox 子集打包进 address 段 */
-    const QString placesDb = m_repo + "/products/places_auto.db";
-    if (QFile::exists(placesDb)) {
-        args << "--places=" + placesDb;
-        m_packLog->append(tr("（含地名库 %1）").arg(placesDb));
-    }
-
-    runCli(&m_packProc, m_packBtn, m_packLog, prog, args, m_repo,
-           [this, outFile](bool ok) {
-        if (ok) {
-            QFileInfo fi(outFile);
-            m_packLog->append(tr("✓ 已生成 %1（%2 MB）")
-                .arg(outFile).arg(fi.size() / 1024.0 / 1024.0, 0, 'f', 1));
-        } else {
-            m_packLog->append(tr("✗ 打包失败"));
-        }
-    });
-}

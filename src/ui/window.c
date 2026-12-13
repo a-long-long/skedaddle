@@ -1740,6 +1740,35 @@ static void paint_frame(Raster *rs, App *a, PaintStats *st)
             pf.behind  = APP_PREFETCH_BEHIND;
             pf.side    = APP_PREFETCH_SIDE;
         }
+        /* 沿路线预取：有活跃路线时，沿路线采样点喂给 mapset */
+        if (a->have_rr && a->rr.pts && a->rr.lat_e7) {
+            int32_t samp[64];  /* 最多 32 个采样点 */
+            int nsamp = 0;
+            int npts = a->rr.n;
+            if (npts > 1) {
+                /* 每隔 npts/32 个点取一个 */
+                int step = npts / 32;
+                if (step < 1) step = 1;
+                /* 从当前位置（视口中心）前方开始采样 */
+                int32_t c_lat = (evb[0] + evb[2]) / 2;
+                /* 找最近的路线点索引 */
+                int best_i = 0;
+                int best_d = 1000000000;
+                for (int k = 0; k < npts; k++) {
+                    int d = abs(a->rr.lat_e7[k] - c_lat);
+                    if (d < best_d) { best_d = d; best_i = k; }
+                }
+                /* 从 best_i 前方采样到路线终点 */
+                for (int k = best_i; k < npts && nsamp < 32; k += step) {
+                    samp[nsamp * 2]     = a->rr.lat_e7[k];
+                    samp[nsamp * 2 + 1] = a->rr.lon_e7[k];
+                    nsamp++;
+                }
+            }
+            mapset_set_route_samples(&a->ms, samp, nsamp);
+        } else {
+            mapset_set_route_samples(&a->ms, NULL, 0);
+        }
         mapset_set_view_prefetch(&a->ms, evb, &pf);   /* 进省才加载、离省卸载 */
     }
 

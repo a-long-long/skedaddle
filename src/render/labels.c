@@ -293,14 +293,15 @@ static double label_scale_bar_m(const MapView *v)
     return mult * step;
 }
 
-/* 比例尺越细，允许显示的地名级别越多；≤1km 全部显示（门牌/POI 也放行）。 */
+/* 比例尺越细，允许显示的地名级别越多；≤1km 全部显示（门牌/POI 也放行）。
+ * 用户要求：z<8（scale>55km）只显示省级+国名；z<9（scale>27km）只显示市级。 */
 static int label_rank_max_for_view(const MapView *v)
 {
     double s = label_scale_bar_m(v);
     if (s >= 1000000.0) return 1;   /* 洲（1000km） */
     if (s >= 500000.0)  return 2;   /* 国家（500km） */
-    if (s >= 100000.0)  return 3;   /* 省（200km / 100km） */
-    if (s >= 50000.0)   return 4;   /* 市（50km） */
+    if (s >= 55000.0)   return 3;   /* 省（z<8，约55km+） */
+    if (s >= 27000.0)   return 4;   /* 市（z<9，约27km+） */
     if (s >= 20000.0)   return 5;   /* 县（20km） */
     if (s >= 10000.0)   return 6;   /* 乡（10km） */
     if (s >= 5000.0)    return 7;   /* 村（5km） */
@@ -927,25 +928,27 @@ void paint_place_labels(Raster *rs, const MapView *v,
         mv_project(v, it->lat, it->lon, &x, &y);
         if (x < 0 || y < 0 || x >= v->w || y >= v->h) continue;
 
-        int tx = x + 10, ty = y - 8;
-        if (halo_on) {
-            int tw = font_text_w(lf, it->name);
-            if (tx + tw >= v->w - 1) tx = v->w - tw - 2;
-            if (tx < 1) tx = 1;
-            if (ty + lf_ch >= v->h - 1) ty = v->h - lf_ch - 2;
-            if (ty < 1) ty = 1;
-        }
+        int tw = font_text_w(lf, it->name);
+        if (tw <= 0) tw = lf_ch * 4;
 
-        int gx = x / g_grid_w, gy = y / g_grid_h;
-        if (gx >= GRID_COLS || gy >= GRID_ROWS) continue;
-        if (g_grid[gy * GRID_COLS + gx]) continue;
+        /* 4 个候选位：右上(默认)、左上、右下、左下。
+         * 每个候选位 = 标签左上角 (cx, cy)。
+         * 依次尝试，第一个不冲突的位置用上。 */
+        int cands[4][2] = {
+            { x + 10, y - lf_ch - 4 },   /* 右上 */
+            { x - tw - 10, y - lf_ch - 4 }, /* 左上 */
+            { x + 10, y + 8 },           /* 右下 */
+            { x - tw - 10, y + 8 },      /* 左下 */
+        };
 
-        /* 高等级区域名（省/市/县）用居中的大字：按实际包围盒占格，避免相邻
-         * 区名互相压字。等级 4 及以上的固定区域名已在上方优先占格。 */
-        int is_admin = 0, ax0 = 0, ay0 = 0, atw = 0;
+        int placed = 0;
+        int tx = 0, ty = 0;
         int agx0 = 0, agx1 = 0, agy0 = 0, agy1 = 0;
+        int is_admin = 0, ax0 = 0, ay0 = 0, atw = 0;
+
+        /* 先试 admin 居中大字（rank<=4） */
         if (show_labels && rank <= 4) {
-            atw = font_text_w(lf, it->name);
+            atw = tw;
             ax0 = x - atw / 2; ay0 = y - lf_ch / 2;
             if (ax0 + atw >= v->w - 1) ax0 = v->w - atw - 2;
             if (ax0 < 1) ax0 = 1;
@@ -963,7 +966,9 @@ void paint_place_labels(Raster *rs, const MapView *v,
                     if (g_grid[yy * GRID_COLS + xx]) { taken = 1; break; }
             is_admin = !taken;
         }
+
         if (is_admin) {
+            /* admin 居中大字直接占格 */
             for (int yy = agy0; yy <= agy1; yy++)
                 for (int xx = agx0; xx <= agx1; xx++)
                     g_grid[yy * GRID_COLS + xx] = 1;
@@ -971,7 +976,6 @@ void paint_place_labels(Raster *rs, const MapView *v,
                           ay0 - lf_up - 3, ay0 + lf_dn + 3,
                           30, 44, 76, 0, 0, 0) != 0)
                 goto oom;
-            /* 小小定位点取代 POI 圆圈：区名代表"一片地方"而非一个设施 */
             {
                 int dy = ay0 + lf_ch + 3;
                 if (lcmd_push(LCMD_DOT, NULL, NULL, x, dy,
@@ -981,14 +985,50 @@ void paint_place_labels(Raster *rs, const MapView *v,
             drawn++;
             continue;
         }
-        /* 大字放不下：退回普通小地名标注，地名数量不缩水 */
 
-        g_grid[gy * GRID_COLS + gx] = 1;
+        /* 非 admin：依次尝试 4 个候选位 */
+        for (int c = 0; c < 4 && !placed; c++) {
+            int cx = cands[c][0], cy = cands[c][1];
+            /* 边界钳制 */
+            if (halo_on) {
+                if (cx + tw >= v->w - 1) cx = v->w - tw - 2;
+                if (cx < 1) cx = 1;
+                if (cy + lf_ch >= v->h - 1) cy = v->h - lf_ch - 2;
+                if (cy < 1) cy = 1;
+            }
+            /* 检查文字占格是否冲突 */
+            int tgx0 = cx / g_grid_w, tgx1 = (cx + tw) / g_grid_w;
+            int tgy0 = cy / g_grid_h, tgy1 = (cy + lf_ch) / g_grid_h;
+            if (tgx0 < 0) tgx0 = 0;
+            if (tgy0 < 0) tgy0 = 0;
+            if (tgx1 >= GRID_COLS) tgx1 = GRID_COLS - 1;
+            if (tgy1 >= GRID_ROWS) tgy1 = GRID_ROWS - 1;
+            int conflict = 0;
+            for (int yy = tgy0; yy <= tgy1 && !conflict; yy++)
+                for (int xx = tgx0; xx <= tgx1; xx++)
+                    if (g_grid[yy * GRID_COLS + xx]) { conflict = 1; break; }
+            if (!conflict) {
+                /* 检查 POI 点占格（只查中心格） */
+                int gx = x / g_grid_w, gy = y / g_grid_h;
+                if (gx < GRID_COLS && gy < GRID_ROWS && g_grid[gy * GRID_COLS + gx])
+                    conflict = 1;
+            }
+            if (!conflict) {
+                /* 占格：文字范围 + POI 中心格 */
+                for (int yy = tgy0; yy <= tgy1; yy++)
+                    for (int xx = tgx0; xx <= tgx1; xx++)
+                        g_grid[yy * GRID_COLS + xx] = 1;
+                int gx = x / g_grid_w, gy = y / g_grid_h;
+                if (gx < GRID_COLS && gy < GRID_ROWS)
+                    g_grid[gy * GRID_COLS + gx] = 1;
+                tx = cx; ty = cy;
+                placed = 1;
+            }
+        }
+        if (!placed) continue;
 
-        /* 门牌（kind 14）：不画图标、灰色小字——它是"地址"不是"设施"，
-         * 配一个蓝圆反而误导。也不走 admin 大字层。 */
+        /* 门牌（kind 14）：不画图标、灰色小字 */
         if (it->kind == 14) {
-            /* 上方 785 行已对本格占格，这里只管文字 */
             if (show_labels) {
                 if (lcmd_push(halo_on ? LCMD_HALO : LCMD_SHADOW, lf, it->name,
                               tx, ty, ty - lf_up - 3, ty + lf_dn + 3,
@@ -999,7 +1039,7 @@ void paint_place_labels(Raster *rs, const MapView *v,
             continue;
         }
 
-        /* 图标与标签独立开关，但共用一个避让格（任一个显示就占格，避免重叠） */
+        /* 图标与标签独立开关，但共用一个避让格 */
         if (show_poi) {
             if (lcmd_push(LCMD_POI, NULL, NULL, x, y,
                           y - 13, y + 13, 0, 0, 0, it->kind, it->sub,
@@ -1008,9 +1048,6 @@ void paint_place_labels(Raster *rs, const MapView *v,
             icons++;
         }
         if (show_labels){
-            /* 全比例尺统一白描边：1px 黑影会把小字糊成一团，500 米 /
-             * 200 米档同样如此。SKEDADDLE_LABEL_HALO=0 恢复旧黑影路径，
-             * 配合 SKEDADDLE_FONT_SHARP=1.0 做逐字节负向对照。 */
             uint8_t lr = (rank <= 6) ? 38 : 46;
             uint8_t lg = (rank <= 6) ? 42 : 48;
             uint8_t lb = (rank <= 6) ? 54 : 56;

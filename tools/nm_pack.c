@@ -58,6 +58,9 @@
  *   skedaddle_nm_pack --in=products/graph/beijing --out=products/maps/beijing.nm \
  *                     --places=products/places_auto.db
  *   skedaddle_nm_pack --in=... --list         # 只打印将要打包哪些文件
+ *   skedaddle_nm_pack --batch=products/graph --out-dir=products/maps \
+ *                     --places=products/places_auto.db
+ *                     # 批量打包父目录下所有省（含 manifest.txt 的子目录）
  */
 
 #include <stdio.h>
@@ -68,6 +71,9 @@
 #include <sys/stat.h>
 #include <sqlite3.h>
 #include <zstd.h>
+#if defined(_WIN32)
+#include <direct.h>
+#endif
 
 /* 64 位文件偏移：Windows/MinGW 的 long 是 32 位，4GB 偏移会回绕成负数。
  * 统一走 64 位 API；POSIX 侧用 ftello/fseeko，不依赖平台特有的 long 宽度。 */
@@ -267,6 +273,30 @@ static int already_compressed(const char *rel)
         size_t L = strlen(rel), S = strlen(sfx[i]);
         if (L > S && strcasecmp(rel + L - S, sfx[i]) == 0) return 1;
     }
+    return 0;
+}
+
+/* 创建多级目录（nm_pack 独立小工具，自己实现） */
+static int sk_mkdir_p(const char *path)
+{
+    char tmp[4096];
+    snprintf(tmp, sizeof(tmp), "%s", path);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/' || *p == '\\') {
+            *p = 0;
+#if defined(_WIN32)
+            _mkdir(tmp);
+#else
+            mkdir(tmp, 0755);
+#endif
+            *p = '/';
+        }
+    }
+#if defined(_WIN32)
+    _mkdir(tmp);
+#else
+    mkdir(tmp, 0755);
+#endif
     return 0;
 }
 
@@ -538,11 +568,98 @@ static void index_update(const char *out_path, const char *name,
     free(lines);
 }
 
-int main(int argc, char **argv)
+/* 批量模式：扫描父目录下含 manifest.txt 的子目录，逐省打包 */
+static int nm_pack_main(int argc, char **argv);   /* 前向声明 */
+static int batch_pack(const char *batch_root, const char *out_dir,
+                      const char *places, int level, int verify)
+{
+    DIR *d = opendir(batch_root);
+    if (!d) {
+        fprintf(stderr, "ERROR: 批量目录打不开 %s\n", batch_root);
+        return 1;
+    }
+    int total = 0, ok = 0, fail = 0;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (strcmp(e->d_name, ".") == 0 || strcmp(e->d_name, "..") == 0) continue;
+        char sub[4096];
+        snprintf(sub, sizeof(sub), "%s/%s", batch_root, e->d_name);
+        struct stat st;
+        if (stat(sub, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+
+        /* 必须含 manifest.txt 才是省目录 */
+        char mpath[4096];
+        snprintf(mpath, sizeof(mpath), "%s/manifest.txt", sub);
+        if (stat(mpath, &st) != 0) continue;
+
+        /* 输出路径 */
+        char out[4096];
+        snprintf(out, sizeof(out), "%s/%s.nm", out_dir, e->d_name);
+
+        printf("\n========== 批量: %s ==========\n", e->d_name);
+        total++;
+
+        /* 构造单省打包参数 */
+        char in_arg[4200], out_arg[4200], level_arg[64], places_arg[4200];
+        snprintf(in_arg, sizeof(in_arg), "--in=%s", sub);
+        snprintf(out_arg, sizeof(out_arg), "--out=%s", out);
+        snprintf(level_arg, sizeof(level_arg), "--level=%d", level);
+        if (places && *places)
+            snprintf(places_arg, sizeof(places_arg), "--places=%s", places);
+        else
+            places_arg[0] = 0;
+
+        /* 直接调用单省打包逻辑（通过 main 的参数解析） */
+        /* 这里用递归调用：构造 argv 数组调 main */
+        const char *argv[] = {
+            "skedaddle_nm_pack",
+            in_arg, out_arg, level_arg,
+            places_arg[0] ? places_arg : NULL,
+            NULL
+        };
+        int argc = 1;
+        for (int i = 1; i < 5 && argv[i]; i++) argc++;
+
+        int rc = nm_pack_main(argc, (char **)argv);
+        if (rc == 0) {
+            ok++;
+            /* 自动验证 */
+            if (verify) {
+                printf("  [验证] 校验 %s ...\n", out);
+                /* 简单验证：检查文件存在 + magic */
+                FILE *vf = fopen(out, "rb");
+                if (vf) {
+                    uint8_t magic[4];
+                    if (fread(magic, 1, 4, vf) == 4 &&
+                        memcmp(magic, "NMAP", 4) == 0) {
+                        printf("  [验证] OK: magic NMAP 匹配\n");
+                    } else {
+                        printf("  [验证] FAIL: magic 不匹配\n");
+                        fail++;
+                    }
+                    fclose(vf);
+                } else {
+                    printf("  [验证] FAIL: 文件打不开\n");
+                    fail++;
+                }
+            }
+        } else {
+            fail++;
+            fprintf(stderr, "  [批量] %s 打包失败（exit %d）\n", e->d_name, rc);
+        }
+    }
+    closedir(d);
+    printf("\n========== 批量完成: %d 省, 成功 %d, 失败 %d ==========\n",
+           total, ok, fail);
+    return fail > 0 ? 1 : 0;
+}
+
+/* 单省打包逻辑（从 main 抽出，供批量调用） */
+static int nm_pack_main(int argc, char **argv)
 {
     const char *in = NULL, *out = NULL, *places = NULL;
     int list_only = 0;
-    int level = 9;   /* v3 默认 9：与 19 相比压缩率差 <2%，耗时差一个数量级 */
+    int level = 9;
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
         size_t L = strlen(a);
@@ -579,13 +696,10 @@ int main(int argc, char **argv)
     int32_t bb_s = 0, bb_w = 0, bb_n = 0, bb_e = 0;
     int has_bbox = (parse_bbox(in, &bb_s, &bb_w, &bb_n, &bb_e) == 0);
 
-    /* --places：从全国地名库抽 bbox 子集（±0.02° 边际，界河/省界上的地名
-     * 两边都收——运行时合并用 INSERT OR IGNORE，重复无害）。缺 bbox 的目录
-     * 不抽（子集没法裁），警告后继续打包其余段。 */
+    /* --places：从全国地名库抽 bbox 子集 */
     long long st_place = -1, st_gram = -1, st_alarm = -1;
     uint8_t *addr_buf = NULL; uint32_t addr_sz = 0;
     if (places && *places) {
-        /* 子库落 <out>.addr_tmp 临时文件，读完即删（不留在产物目录） */
         char tmp[4096 + 32];
         snprintf(tmp, sizeof(tmp), "%s.addr_tmp", out ? out : "addr.tmp");
         if (!has_bbox) {
@@ -597,9 +711,8 @@ int main(int argc, char **argv)
                                      bb_s - 200000, bb_w - 200000,
                                      bb_n + 200000, bb_e + 200000,
                                      &st_place, &st_gram, &st_alarm) != 0) {
-            /* 子集抽失败不阻断打包：地名库是可选增强（sidecar 仍在） */
             fprintf(stderr, "WARN: address 段抽不出，本包不带内嵌地名库\n");
-            fl.n--;   /* 撤掉刚 push 的占位 */
+            fl.n--;
             free(fl.paths[fl.n]);
         } else {
             uint32_t sz = 0;
@@ -610,8 +723,6 @@ int main(int argc, char **argv)
                 fl.n--;
                 free(fl.paths[fl.n]);
             } else {
-                /* places.db 是虚拟文件（不在输入目录）——子库内容留在内存，
-                 * 写段时由数据单遍特判取用，不再读盘 */
                 addr_buf = buf;
                 addr_sz  = sz;
                 fl.sizes[fl.n - 1] = sz;
@@ -621,7 +732,7 @@ int main(int argc, char **argv)
         }
     }
 
-    /* 按名字排序，让输出可复现（paths/sizes 联动） */
+    /* 按名字排序 */
     fl_sort(&fl);
 
     /* 分 section 统计 */
@@ -655,7 +766,6 @@ int main(int argc, char **argv)
     FILE *f = fopen(out, "wb");
     if (!f) { perror("fopen"); return 1; }
 
-    /* section（顺序固定；address 仅在 --places 抽出子库时存在） */
     const int n_sec = 3 + (addr_buf ? 1 : 0);
     NmSection sec[4];
     memset(sec, 0, sizeof(sec));
@@ -664,10 +774,9 @@ int main(int argc, char **argv)
     strcpy(sec[2].name, "contour");
     if (n_sec > 3) strcpy(sec[3].name, "address");
 
-    /* section 内头起始偏移 = header + 目录表 */
     for (int i = 0; i < n_sec; i++) sec[i].offset = 0;
 
-    /* 写 header（v3：bbox 从 manifest 读 + CRC32） */
+    /* 写 header */
     uint8_t hdr[NM_HEADER_SIZE];
     memset(hdr, 0, sizeof(hdr));
     uint32_t magic = NM_MAGIC;
@@ -677,7 +786,7 @@ int main(int argc, char **argv)
     memcpy(hdr + 4, &ver,   4);
     memcpy(hdr + 8, &nsec,  4);
     if (has_bbox) {
-        memcpy(hdr + 12, &bb_w, 4);   /* offset 12-27: w,e,s,n */
+        memcpy(hdr + 12, &bb_w, 4);
         memcpy(hdr + 16, &bb_e, 4);
         memcpy(hdr + 20, &bb_s, 4);
         memcpy(hdr + 24, &bb_n, 4);
@@ -685,17 +794,16 @@ int main(int argc, char **argv)
     } else {
         printf("WARN: 无法解析 manifest bbox_e7，bbox 留空\n");
     }
-    /* CRC32：crc 字段（28..32）置 0 后对整个 header 计算 */
     uint32_t crc = nm_crc32(hdr, NM_HEADER_SIZE);
     memcpy(hdr + 28, &crc, 4);
     if (wbuf(f, hdr, sizeof(hdr)) != 0) goto write_fail;
 
-    /* 写目录表（offset/size 先 0，写完回写） */
+    /* 写目录表 */
     for (int i = 0; i < n_sec; i++) {
         if (wbuf(f, &sec[i], NM_SECTION_HDR) != 0) goto write_fail;
     }
 
-    /* 逐 section 写（单遍：数据边写边收集 TOC，写完统一回写） */
+    /* 逐 section 写 */
     for (int s = 0; s < n_sec; s++) {
         const char *want = sec[s].name;
 
@@ -706,10 +814,8 @@ int main(int argc, char **argv)
         NmTocEnt *ent = calloc(nfiles ? nfiles : 1, sizeof(NmTocEnt));
         if (!ent) { fprintf(stderr, "ERROR: OOM\n"); goto write_fail; }
 
-        /* 目录表 offset = 段内头（nfiles）位置，size 含内部头 */
         int64_t sec_off = nm_ftell64(f);
 
-        /* 文件名池 path_off 预分配（与数据顺序一致） */
         uint32_t name_off = 0, idx = 0;
         for (size_t i = 0; i < fl.n; i++) {
             if (strcmp(section_of(fl.paths[i]), want) != 0) continue;
@@ -718,7 +824,6 @@ int main(int argc, char **argv)
             idx++;
         }
 
-        /* nfiles + TOC 占位 */
         if (wbuf(f, &nfiles, 4) != 0) goto write_fail;
         int64_t toc_base = nm_ftell64(f);
         for (uint32_t i = 0; i < nfiles; i++) {
@@ -734,7 +839,7 @@ int main(int argc, char **argv)
         }
         while ((nm_ftell64(f) & 3) != 0) fputc(0, f);
 
-        /* 数据单遍：压缩或原文，TOC 条目现场记录 */
+        /* 数据单遍 */
         uint32_t total_written = 0, total_raw = 0;
         uint32_t n_raw = 0, n_zstd = 0;
         idx = 0;
@@ -743,7 +848,6 @@ int main(int argc, char **argv)
             uint32_t raw_sz = 0;
             uint8_t *raw;
             if (strcmp(fl.paths[i], "places.db") == 0 && addr_buf) {
-                /* 虚拟文件：地址子库在内存里（不在输入目录） */
                 raw = malloc(addr_sz ? addr_sz : 1);
                 if (!raw) { fprintf(stderr, "ERROR: OOM\n"); goto write_fail; }
                 memcpy(raw, addr_buf, addr_sz);
@@ -760,7 +864,6 @@ int main(int argc, char **argv)
             ent[idx].raw_sz = raw_sz;
             total_raw += raw_sz;
 
-            /* 空文件：不占数据区，zstd_sz=0（v2 起的约定，读取端按空处理） */
             if (raw_sz == 0) {
                 ent[idx].zstd_sz = 0;
                 idx++;
@@ -784,7 +887,6 @@ int main(int argc, char **argv)
                         continue;
                     }
                     free(cbuf);
-                    /* 压缩失败退回原文，TOC 用 RAW_FLAG 明确标记（v2 靠读取端猜） */
                 }
             }
             if (wbuf(f, raw, raw_sz) != 0) { free(raw); goto write_fail; }
@@ -797,17 +899,14 @@ int main(int argc, char **argv)
         }
         while ((nm_ftell64(f) & 3) != 0) fputc(0, f);
 
-        /* 回写 TOC：path_off + raw_sz + zstd_sz */
+        /* 回写 TOC */
         if (nm_fseek64(f, toc_base, SEEK_SET) != 0) goto write_fail;
         for (uint32_t i = 0; i < nfiles; i++) {
             if (wbuf(f, &ent[i], NM_TOC_ENT) != 0) goto write_fail;
         }
         if (fseek(f, 0, SEEK_END) != 0) goto write_fail;
 
-        /* 回写 section 目录表：offset=段内头，size 含内部头（读取端直接定位）。
-         * ★ 条目布局 name[24]+offset+size：必须写 +24/+28 —— v2 曾写到 +0/+4，
-         *   把 section 名覆盖成数字（这就是 v2 读取端"目录表不可信，只能顺序猜"
-         *   的根因，2026-12-07 排缺陷时揪出）。 */
+        /* 回写 section 目录表 */
         int64_t end = nm_ftell64(f);
         sec[s].offset = (uint32_t)sec_off;
         sec[s].size   = (uint32_t)(end - sec_off);
@@ -828,11 +927,10 @@ int main(int argc, char **argv)
 
     if (fflush(f) != 0 || fclose(f) != 0) {
         fprintf(stderr, "ERROR: 写盘失败 %s\n", out);
-        remove(out);   /* 半截产物不如没有 */
+        remove(out);
         return 1;
     }
     printf("输出: %s\n", out);
-    /* 清单：同目录 nm_index.txt 增量更新（mapset_load 优先读它，不扫目录试错） */
     char prov[256];
     snprintf(prov, sizeof(prov), "%s", base_name_of(out));
     size_t plen = strlen(prov);
@@ -848,4 +946,48 @@ write_fail:
     remove(out);
     free(addr_buf);
     return 1;
+}
+
+int main(int argc, char **argv)
+{
+    const char *batch = NULL, *out_dir = NULL;
+    int verify = 0;
+    int level = 9;
+
+    /* 解析批量模式参数 */
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        size_t L = strlen(a);
+        if (L > 7 && strncmp(a, "--batch=", 8) == 0) {
+            batch = a + 8;
+        } else if (L > 9 && strncmp(a, "--out-dir=", 10) == 0) {
+            out_dir = a + 10;
+        } else if (strcmp(a, "--verify") == 0) {
+            verify = 1;
+        } else if (L > 9 && strncmp(a, "--level=", 8) == 0) {
+            level = atoi(a + 8);
+        }
+    }
+
+    /* 批量模式 */
+    if (batch) {
+        if (!out_dir) {
+            fprintf(stderr, "ERROR: --batch 需要配合 --out-dir=<输出目录>\n");
+            return 1;
+        }
+        /* 确保输出目录存在 */
+        sk_mkdir_p(out_dir);
+        /* 从批量参数中提取 --places */
+        const char *places = NULL;
+        for (int i = 1; i < argc; i++) {
+            if (strncmp(argv[i], "--places=", 9) == 0) {
+                places = argv[i] + 9;
+                break;
+            }
+        }
+        return batch_pack(batch, out_dir, places, level, verify);
+    }
+
+    /* 单省模式：转交 nm_pack_main */
+    return nm_pack_main(argc, argv);
 }

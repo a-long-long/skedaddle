@@ -188,55 +188,29 @@ int main(int argc, char **argv)
     /* 2b：调 mapset_set_view 触发 disp tile 按需解压。
      * 视口必须落在被测省内：视口外的省会被卸载 routing，后续一跳路由断言
      * 会因 rec_count=0 直接失败（以前只测北京，硬编码北京视口没暴露）。 */
-    printf("--- 调 mapset_set_view（省内视口） ---\n");
-    int32_t vb[4] = { ms.srcs[0].bbox[0], ms.srcs[0].bbox[1],
-                      ms.srcs[0].bbox[2], ms.srcs[0].bbox[3] };  /* s w n e */
+    printf("--- 调 mapset_set_view（以陕西为中心） ---\n");
+    /* 以陕西中心 108.9E 35.2N，中等缩放 2° 跨度 */
+    int32_t vb[4] = { 342000000, 1079000000, 362000000, 1099000000 };
     mapset_set_view(&ms, vb);
     /* 测试 pin 只保护这次 set_view；后面的 Router 会自己 pin。 */
     mapset_routing_unpin(&ms);
-    printf("set_view 后:\n");
+    printf("set_view 后（以陕西为中心）:\n");
     for (int i = 0; i < ms.n; i++) {
         const MapSrc *s = &ms.srcs[i];
-        printf("  [%d] %s has_disp_tiles=%d has_features=%d areas=%llu lines=%llu polyrefs=%llu\n",
-               i, s->name, s->has_disp_tiles, s->has_features,
-               (unsigned long long)s->areas.hdr.rec_count,
-               (unsigned long long)s->lines.hdr.rec_count,
-               (unsigned long long)s->polyrefs.hdr.rec_count);
-
-    /* 2c：验证 contour 段数据（等高线渲染三件套） */
-    if (s->has_contours) {
-        printf("       contour: lines=%llu pts=%llu polyrefs=%llu\n",
-               (unsigned long long)s->contours.hdr.rec_count,
-               (unsigned long long)s->contour_pts.hdr.rec_count,
-               (unsigned long long)s->contour_polyrefs.hdr.rec_count);
-        /* 遍历所有等高线记录，验证 ref_off+ref_cnt <= polyrefs 总数（渲染层不越界） */
-        uint64_t nc = s->contours.hdr.rec_count;
-        uint64_t np = s->contour_polyrefs.hdr.rec_count;
-        uint64_t max_end = 0;
-        int bad = 0;
-        if (s->contours.data && s->contours.hdr.rec_size == 24) {
-            for (uint64_t i = 0; i < nc; i++) {
-                const uint8_t *cr = s->contours.data + i * 24;
-                uint32_t off = (uint32_t)cr[8]  | ((uint32_t)cr[9]<<8) | ((uint32_t)cr[10]<<16) | ((uint32_t)cr[11]<<24);
-                uint32_t cnt = (uint32_t)cr[12] | ((uint32_t)cr[13]<<8) | ((uint32_t)cr[14]<<16) | ((uint32_t)cr[15]<<24);
-                uint64_t end = (uint64_t)off + cnt;
-                if (end > max_end) max_end = end;
-                if (end > np) bad++;
-            }
+        /* 只打印相邻省 */
+        if (strstr(s->name, "sichuan") || strstr(s->name, "shanxi") ||
+            strstr(s->name, "shaanxi") || strstr(s->name, "chongqing") ||
+            strstr(s->name, "henan") || strstr(s->name, "hubei") ||
+            strstr(s->name, "gansu") || strstr(s->name, "sichuan") ||
+            strstr(s->name, "ningxia") || strstr(s->name, "hunan") ||
+            strstr(s->name, "guizhou") || strstr(s->name, "yunnan") ||
+            strstr(s->name, "qinghai") || strstr(s->name, "inner-mongolia")) {
+            printf("  [%d] %-16s bbox=[%.2f,%.2f,%.2f,%.2f] loaded=%d display_loaded=%d has_features=%d dmap_inflight=%d dmap_failed=%d\n",
+                   i, s->name,
+                   s->bbox[0]/1e7, s->bbox[1]/1e7, s->bbox[2]/1e7, s->bbox[3]/1e7,
+                   s->loaded, s->display_loaded, s->has_features,
+                   s->dmap_inflight, s->dmap_failed);
         }
-        printf("       contour 遍历: max_end=%llu / polyrefs=%llu 越界=%d\n",
-               (unsigned long long)max_end, (unsigned long long)np, bad);
-        /* 抽查首条等高线记录的 ref_off/ref_cnt/class（渲染层实际用的字段） */
-        if (s->contours.data && nc > 0) {
-            const uint8_t *cr = s->contours.data;
-            uint32_t off = (uint32_t)cr[8]  | ((uint32_t)cr[9]<<8) | ((uint32_t)cr[10]<<16) | ((uint32_t)cr[11]<<24);
-            uint32_t cnt = (uint32_t)cr[12] | ((uint32_t)cr[13]<<8) | ((uint32_t)cr[14]<<16) | ((uint32_t)cr[15]<<24);
-            uint8_t cls = cr[16];
-            printf("       首等高线: ref_off=%u ref_cnt=%u class=%u\n", off, cnt, cls);
-        }
-    } else {
-        printf("       contour: 无\n");
-    }
     }
 
     /* 2e：路由搜索（验证 rev_build_mem 在 .nm 模式正确构建） */

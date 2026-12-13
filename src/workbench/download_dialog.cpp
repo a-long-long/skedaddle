@@ -93,22 +93,22 @@ DownloadDialog::DownloadDialog(const QString &sourcesDir, const QString &repoRoo
     resize(840, 580);
 
     m_tree = new QTreeWidget;
-    m_tree->setHeaderLabel(QString::fromUtf8(i18n_tr("可下载区域（✓已就绪 ⤓待转换 ·未下载）")));
+    m_tree->setHeaderLabel(QString::fromUtf8(i18n_tr("可下载区域（✓已下载 ·未下载）")));
+    m_tree->setSelectionMode(QAbstractItemView::MultiSelection);  /* 2026-12-12 多选批量下载 */
     fillTree(m_tree->invisibleRootItem(), buildRegions());
     refreshStatus();                 /* 计算每个节点的已下载状态/子区域计数 */
     m_tree->expandToDepth(0);        /* 默认展开到洲级 */
 
-    m_info = new QLabel(QString::fromUtf8(i18n_tr("选择左侧一个地区，查看下载链接并下载。")));
+    m_info = new QLabel(QString::fromUtf8(i18n_tr("可多选地区后点「下载」。")));
     m_url  = new QLineEdit; m_url->setReadOnly(true);
     m_prog = new QProgressBar; m_prog->setRange(0, 100); m_prog->setValue(0);
     m_log  = new QTextEdit; m_log->setReadOnly(true);
-    m_dl   = new QPushButton(QString::fromUtf8(i18n_tr("下载并转换"))); m_dl->setEnabled(false);
+    m_dl   = new QPushButton(QString::fromUtf8(i18n_tr("下载"))); m_dl->setEnabled(false);
     m_copy = new QPushButton(QString::fromUtf8(i18n_tr("复制下载链接"))); m_copy->setEnabled(false);
     m_close= new QPushButton(QString::fromUtf8(i18n_tr("关闭")));
-    m_contourCb = new QCheckBox(QString::fromUtf8(i18n_tr("同时生成 SRTM 等高线")));
 
     connect(m_tree, &QTreeWidget::itemSelectionChanged, this, &DownloadDialog::onSelChanged);
-    connect(m_dl,    &QPushButton::clicked, this, &DownloadDialog::startDownload);
+    connect(m_dl,    &QPushButton::clicked, this, &DownloadDialog::startQueueDownload);
     connect(m_copy,  &QPushButton::clicked, this, &DownloadDialog::copyUrl);
     connect(m_close, &QPushButton::clicked, this, &QDialog::accept);
 
@@ -120,7 +120,6 @@ DownloadDialog::DownloadDialog(const QString &sourcesDir, const QString &repoRoo
     rv->addWidget(m_url);
     rv->addWidget(m_prog);
     rv->addWidget(m_log, 1);
-    rv->addWidget(m_contourCb);
     rv->addSpacing(6);
     auto *hb = new QHBoxLayout;
     hb->addWidget(m_dl); hb->addWidget(m_copy); hb->addStretch(1); hb->addWidget(m_close);
@@ -165,15 +164,15 @@ QVector<GeoRegion> DownloadDialog::buildRegions() const
        << leaf(i18n_tr("四川"), "asia/china/sichuan")
        << leaf(i18n_tr("贵州"), "asia/china/guizhou")
        << leaf(i18n_tr("云南"), "asia/china/yunnan")
-       << leaf(i18n_tr("西藏"), "asia/china/xizang")
+       << leaf(i18n_tr("西藏"), "asia/china/tibet")
        << leaf(i18n_tr("陕西"), "asia/china/shaanxi")
        << leaf(i18n_tr("甘肃"), "asia/china/gansu")
        << leaf(i18n_tr("青海"), "asia/china/qinghai")
        << leaf(i18n_tr("宁夏"), "asia/china/ningxia")
        << leaf(i18n_tr("新疆"), "asia/china/xinjiang")
-       << leaf(i18n_tr("香港"), "asia/china/hongkong")
+       << leaf(i18n_tr("香港"), "asia/china/hong-kong")
        << leaf(i18n_tr("澳门"), "asia/china/macau")
-       << leaf(i18n_tr("台湾"), "asia/china/taiwan");
+       << leaf(i18n_tr("台湾"), "asia/taiwan");
 
     QVector<GeoRegion> asia;
     asia << branch(i18n_tr("中国"), cn)
@@ -391,17 +390,9 @@ DownloadDialog::RegionState DownloadDialog::regionState(const QString &path) con
 {
     if (path.isEmpty()) return RegionState::Absent;    /* 枝不参与判定 */
     const QString nm = path.section('/', -1);          /* asia/china/gansu → gansu */
-
-    /* 产物就绪的唯一判据：manifest.txt。extract 成功收尾才写它，目录/文件名
-     * 存在都不作数（目录可能是空壳、半途失败、或被清过）。两种命名都认。 */
-    for (const QString &dir : {m_repo + "/products/graph/" + nm,
-                               m_repo + "/products/graph/" + nm + "-latest"}) {
-        if (QFile::exists(dir + "/manifest.txt"))
-            return RegionState::Ready;
-    }
-    /* 有源 pbf 但没产物 = 下了原料没转换：不是"已就绪"，是"待转换"。 */
+    /* PBF 源文件存在 = 已下载（2026-12-12：简化为只看源文件，不管转换产物）。 */
     if (QFile::exists(m_sources + "/" + nm + "-latest.osm.pbf"))
-        return RegionState::PbfOnly;
+        return RegionState::Downloaded;
     return RegionState::Absent;
 }
 
@@ -417,16 +408,12 @@ QPair<int,int> DownloadDialog::refreshItem(QTreeWidgetItem *it)
     QString path = it->data(0, ROLE_PATH).toString();
     QString base = it->data(0, ROLE_NAME).toString();
 
-    if (it->childCount() == 0) {                  /* 叶子：三态判定 */
+    if (it->childCount() == 0) {                  /* 叶子：两态判定 */
         QString suffix; QColor col; bool ready = false;
         switch (regionState(path)) {
-        case RegionState::Ready:                  /* 产物齐全，真能出图 */
-            suffix = QString::fromUtf8(i18n_tr("  ✓地图已就绪"));
+        case RegionState::Downloaded:             /* PBF 已落盘 */
+            suffix = QString::fromUtf8(i18n_tr("  ✓已下载"));
             col = QColor(0, 128, 0); ready = true;
-            break;
-        case RegionState::PbfOnly:                /* 只有原料，还没转换 */
-            suffix = QString::fromUtf8(i18n_tr("  ⤓源文件已下载·待转换"));
-            col = QColor(180, 120, 0);
             break;
         default:
             suffix = QString::fromUtf8(i18n_tr("  ·未下载"));
@@ -532,32 +519,35 @@ int DownloadDialog::leafStateForTest(const QString &leaf) const
 
 void DownloadDialog::onSelChanged()
 {
-    QString p = currentPath();
-    if (p.isEmpty()) {
+    /* 多选模式下：统计选中的叶子数量 */
+    int selCount = 0;
+    QString firstUrl;
+    for (QTreeWidgetItem *it : m_tree->selectedItems()) {
+        if (it->childCount() == 0) {   /* 叶子 */
+            QString p = it->data(0, ROLE_PATH).toString();
+            if (!p.isEmpty()) {
+                selCount++;
+                if (firstUrl.isEmpty())
+                    firstUrl = QString("https://download.geofabrik.de/%1-latest.osm.pbf").arg(p);
+            }
+        }
+    }
+
+    if (selCount == 0) {
         m_url->clear();
-        m_info->setText(QString::fromUtf8(i18n_tr("请选择最末级地区（带下载链接的）查看详情。")));
+        m_info->setText(QString::fromUtf8(i18n_tr("可多选地区（Ctrl/Shift 多选），点「下载」批量下载。")));
         m_dl->setEnabled(false);
         m_copy->setEnabled(false);
         return;
     }
-    m_url->setText(currentUrl());
-    /* 三态提示（2026-11-16）：源 pbf 在 ≠ 地图可用——明确告诉用户还差哪一步。 */
-    QString tail;
-    switch (regionState(p)) {
-    case RegionState::Ready:
-        tail = QString::fromUtf8(i18n_tr("\n（本地地图已就绪；点「下载并转换」会先比对远端，有更新才重下）"));
-        break;
-    case RegionState::PbfOnly:
-        tail = QString::fromUtf8(i18n_tr("\n（本地已有源文件、尚未转换；点「下载并转换」将直接转换，无需重新下载）"));
-        break;
-    default:
-        break;
+
+    m_url->setText(firstUrl);
+    if (selCount == 1) {
+        m_info->setText(QString::fromUtf8(i18n_tr("选中 1 个地区，将下载到 %1/")).arg(m_sources));
+    } else {
+        m_info->setText(QString::fromUtf8(i18n_tr("选中 %1 个地区，将逐省排队下载（每省 4 线程并行）。")).arg(selCount));
     }
-    m_info->setText(QString::fromUtf8(i18n_tr("将下载：%1\n保存到：%2/%3-latest.osm.pbf"
-                    "\n（4 线程并行 + 断点续传：中断后自动重试；再次点击「下载并转换」从断点继续"
-                    "\n若本地已存在，会先比对远端；有更新则询问是否更新）")).arg(currentName()).arg(m_sources).arg(currentName())
-                    + tail);
-    m_dl->setEnabled(true);
+    m_dl->setEnabled(!m_queueRunning);
     m_copy->setEnabled(true);
 }
 
@@ -572,29 +562,8 @@ void DownloadDialog::copyUrl()
 
 void DownloadDialog::startDownload()
 {
-    QString path = currentPath();
-    if (path.isEmpty()) return;
-
-    m_dlName   = currentName();
-    m_target   = m_sources + "/" + m_dlName + "-latest.osm.pbf";
-    m_dlUrl    = currentUrl();
-    m_retries  = 0;
-    m_noRange  = false;              /* 服务器 Range 支持情况按会话重探 */
-    abortSegs();                     /* 上一次未完的请求作废（.part 保留） */
-
-    /* 本地已有完整 pbf → 比对远端是否有更新，有更新才询问（口径同旧版）。
-     * 注意 .part 残片不算"已存在"——regionDownloaded 只认最终文件名。 */
-    if (QFile::exists(m_target) && QFileInfo(m_target).size() > 0) {
-        setBusy(true);
-        logLine(trd("本地已存在 %1。正在比对远端是否有更新…").arg(m_target));
-        QNetworkRequest req(m_dlUrl);
-        applyTransferTimeout(req);
-        QNetworkReply *r = m_nam->head(req);
-        connect(r, &QNetworkReply::finished, this, [this, r]() { onHeadFinished(r); });
-        return;
-    }
-
-    downloadNow();
+    /* 旧入口：包装为单任务队列下载 */
+    startQueueDownload();
 }
 
 /* ---------------- aria2 下载引擎（2026-11-15）----------------
@@ -731,8 +700,8 @@ void DownloadDialog::onAria2Finished(int code, QProcess::ExitStatus st)
         return;
     }
     m_prog->setValue(100);
-    logLine(trd("下载完成（%1 字节），开始转换…").arg(sz));
-    startConvert();
+    logLine(trd("下载完成（%1 字节）").arg(sz));
+    onCurrentTaskDone();
 }
 
 /* ---------------- 断点续传 + 多点传输（2026-11-13）----------------
@@ -1040,8 +1009,8 @@ void DownloadDialog::onAllSegsDone()
         setBusy(false);
         return;
     }
-    logLine(trd("下载完成（%1 字节），开始转换…").arg(m_target));
-    startConvert();
+    logLine(trd("下载完成（%1 字节）").arg(m_target));
+    onCurrentTaskDone();
 }
 
 /* 中止全部段请求并关闭 .part 句柄（**保留** .part 与 meta 供续传）。
@@ -1061,9 +1030,8 @@ void DownloadDialog::abortSegs()
 void DownloadDialog::scheduleRetry(const QString &why)
 {
     if (m_retries >= SK_DL_MAX_RETRY) {
-        logLine(trd("多次重试仍失败（%1），已保留已下载部分。"
-                    "再次点击「下载并转换」将从断点续传。").arg(why));
-        setBusy(false);
+        logLine(trd("多次重试仍失败（%1），跳过此地区。").arg(why));
+        onCurrentTaskFailed();
         return;
     }
     m_retries++;
@@ -1146,18 +1114,16 @@ void DownloadDialog::clearPart()
 }
 
 /* 本地已有 pbf 时，先发 HEAD 比对远端新鲜度：
- *   - 比对失败（无网络/无法访问）→ 稳妥起见跳过下载，但产物没就绪就补转换；
- *   - 远端无更新 → 跳过下载；产物没就绪同样补转换（2026-11-16 修）；
+ *   - 比对失败（无网络/无法访问）→ 保留本地文件，跳过；
+ *   - 远端无更新 → 跳过，本地文件已就绪；
  *   - 远端有更新 → 弹窗询问用户是否更新。 */
 void DownloadDialog::onHeadFinished(QNetworkReply *r)
 {
     r->deleteLater();
-    m_dl->setEnabled(true); m_copy->setEnabled(true);
 
     if (r->error() != QNetworkReply::NoError) {
-        m_log->append(QString::fromUtf8(i18n_tr("无法比对远端（%1）。为稳妥起见保留本地文件，跳过下载。"
-                        "如需强制刷新，请先删除本地文件后重试。")).arg(r->errorString()));
-        convertExistingIfNeeded();
+        logLine(trd("无法比对远端（%1），保留本地文件，跳过下载。").arg(r->errorString()));
+        onCurrentTaskDone();
         return;
     }
 
@@ -1176,8 +1142,8 @@ void DownloadDialog::onHeadFinished(QNetworkReply *r)
     }
 
     if (!remoteNewer) {
-        m_log->append(QString::fromUtf8(i18n_tr("远端无更新（本地已是最新），跳过下载。")));
-        convertExistingIfNeeded();
+        logLine(trd("远端无更新（%1 已是最新），跳过。").arg(m_dlName));
+        onCurrentTaskDone();
         return;
     }
 
@@ -1186,277 +1152,204 @@ void DownloadDialog::onHeadFinished(QNetworkReply *r)
         QString::fromUtf8(i18n_tr("本地已有 %1，远端存在更新版本。是否下载更新？\n（选择\"否\"将保留本地文件。）")).arg(m_dlName),
         QMessageBox::Yes | QMessageBox::No, QMessageBox::Yes);
     if (ret == QMessageBox::Yes) {
-        m_log->append(QString::fromUtf8(i18n_tr("用户选择更新，开始下载…")));
+        logLine(trd("用户选择更新，开始下载…"));
         downloadNow();
     } else {
-        m_log->append(QString::fromUtf8(i18n_tr("用户选择保留本地文件，跳过下载。")));
-        convertExistingIfNeeded();       /* 保留本地文件 ≠ 地图已就绪 */
+        logLine(trd("用户选择保留本地文件，跳过下载。"));
+        onCurrentTaskDone();
     }
 }
 
-/* 本地已有 pbf、但不需要（或无法）重新下载时：产物没就绪就直接补一次转换。
- * ★ 2026-11-16 修：这条路径原来只记一句"跳过"就返回——源 pbf 被当成"已就绪"，
- *   用户点了「下载并转换」却既不下也不转，地图永远是空的。 */
-void DownloadDialog::convertExistingIfNeeded()
+/* 下载队列处理（2026-12-12）：
+ * 用户多选叶子后点「下载」→ startQueueDownload() 构建队列 → processNextInQueue()
+ * 逐省下载 → 完成后 onCurrentTaskDone() 自动处理下一个。 */
+
+void DownloadDialog::startQueueDownload()
 {
-    if (regionState(m_dlName) == RegionState::Ready) {
-        m_log->append(QString::fromUtf8(i18n_tr("本地地图已就绪，无需重复转换。")));
-        setBusy(false);
+    m_queue.clear();
+    for (QTreeWidgetItem *it : m_tree->selectedItems()) {
+        if (it->childCount() == 0) {   /* 叶子 */
+            QString path = it->data(0, ROLE_PATH).toString();
+            if (path.isEmpty()) continue;
+            DownloadTask t;
+            t.name   = path.section('/', -1);
+            t.url    = QString("https://download.geofabrik.de/%1-latest.osm.pbf").arg(path);
+            t.target = m_sources + "/" + t.name + "-latest.osm.pbf";
+            /* 跳过已下载的 */
+            if (QFile::exists(t.target) && QFileInfo(t.target).size() > 0) {
+                logLine(trd("跳过 %1（已下载）").arg(t.name));
+                continue;
+            }
+            m_queue.append(t);
+        }
+    }
+
+    if (m_queue.isEmpty()) {
+        logLine(trd("没有需要下载的地区。"));
         return;
     }
-    m_log->append(QString::fromUtf8(i18n_tr("本地有源文件但地图未就绪，直接进入转换…")));
-    startConvert();
+
+    m_queueRunning = true;
+    m_dl->setEnabled(false);
+    m_prog->setRange(0, 100);
+    m_prog->setValue(0);
+
+    /* 多省 + aria2 可用 → 批量并行模式（aria2 内部管理 3 省同时下载） */
+    if (m_queue.size() >= 2 && useAria2()) {
+        logLine(trd("队列：%1 个地区待下载，使用 aria2 批量并行（3 省同时）…").arg(m_queue.size()));
+        startBatchDownload();
+        return;
+    }
+
+    /* 单省或无 aria2 → 串行模式 */
+    logLine(trd("队列：%1 个地区待下载，开始处理…").arg(m_queue.size()));
+    processNextInQueue();
 }
 
-/* 下载定稿后触发转换：sync_maps.sh 会扫整个 sources/ 把新 PBF 转成可加载的
- * 路网。异步跑（转换一个省可能几分钟），完成后通知主窗口重载图集。 */
-/* Windows 盘符路径 → MSYS POSIX 路径：e:/x/y → /e/x/y。
- * bash 对 "e:/x" 形式的**参数**不识别（会当相对路径，报 No such file），
- * 环境变量里的反斜杠路径还会被当转义符——传给 bash 的一切路径都得转换
- * （2026-11-15 排查转换 exit 127 时定位到）。 */
-static QString toPosixPath(const QString &win)
+/* aria2 批量模式：写 URL 列表到临时文件，一次进程调用下载全部。
+ * --max-concurrent-downloads=3：3 省同时下载，每省内部 4 连接 = 总 12 连接。 */
+void DownloadDialog::startBatchDownload()
 {
-    if (win.size() >= 2 && win[1] == ':')
-        return QStringLiteral("/") + win[0].toLower() + win.mid(2);
-    return win;
-}
+    const QString exe = findAria2();
+    QDir().mkpath(m_sources);
 
-/* 找一个**真 bash**（MSYS2/Git Bash，2026-11-15）：
- * CreateProcess 对 "bash" 的解析顺序是 System32 排在 PATH **前面**，而
- * System32 里的 bash.exe 是 WSL 启动器——WSL 根文件系统里没有 /e/，
- * sync_maps.sh 必报 No such file（exit 127）。所以不能裸调 "bash"，
- * 必须按绝对路径命中 MSYS2/Git 的 bash。SKEDADDLE_BASH 可显式指定。 */
-static QString findBash()
-{
-    if (const char *env = qgetenv("SKEDADDLE_BASH"))
-        if (*env) return QString::fromLocal8Bit(env);
-    for (const QString &c : {
-             QStringLiteral("D:/msys64/usr/bin/bash.exe"),
-             QStringLiteral("C:/msys64/usr/bin/bash.exe"),
-             QStringLiteral("C:/Program Files/Git/bin/bash.exe"),
-             QStringLiteral("C:/Program Files/Git/usr/bin/bash.exe"),
-         })
-        if (QFile::exists(c)) return c;
-    return QStringLiteral("bash");   /* 兜底：交给 PATH（警告质量，可能命中 WSL） */
-}
+    /* 写 URL 列表文件（aria2 -i 格式：每行 URL，后面跟着 out= 和 dir= 参数） */
+    const QString listFile = QDir::tempPath() + QStringLiteral("/skedaddle_dl_list.txt");
+    QFile f(listFile);
+    if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        logLine(trd("无法创建下载列表文件，退回串行模式。"));
+        processNextInQueue();
+        return;
+    }
+    for (const DownloadTask &t : m_queue) {
+        f.write(t.url.toUtf8());
+        f.write("\n");
+        f.write(QStringLiteral("  out=%1\n").arg(QFileInfo(t.target).fileName()).toUtf8());
+    }
+    f.close();
 
-void DownloadDialog::startConvert()
-{
-    /* 转换期间禁掉「下载/复制」：sync_maps.sh 会扫整个 sources/，重复点出
-       两个进程会互相踩产物（2026-11-16：补转换路径接进来后更容易点到）。 */
-    setBusy(true);
+    m_batchTotal = m_queue.size();
+    m_batchDone = 0;
+    m_lastAriaPct = -1;
+
+    QStringList args;
+    args << QStringLiteral("--continue=true")
+         << QStringLiteral("--allow-overwrite=true")
+         << QStringLiteral("--max-concurrent-downloads=3")   /* 3 省同时 */
+         << QStringLiteral("--max-connection-per-server=4")   /* 每省 4 连接 */
+         << QStringLiteral("--split=4")
+         << QStringLiteral("--min-split-size=8M")
+         << QStringLiteral("--file-allocation=none")
+         << QStringLiteral("--max-tries=5")
+         << QStringLiteral("--retry-wait=3")
+         << QStringLiteral("--console-log-level=warn")
+         << QStringLiteral("--summary-interval=2")
+         << QStringLiteral("--download-result=hide")
+         << QStringLiteral("--dir=%1").arg(QDir::toNativeSeparators(m_sources))
+         << QStringLiteral("-i=%1").arg(QDir::toNativeSeparators(listFile));
+
+    const QString proxy = aria2ProxyArg();
+    if (!proxy.isEmpty())
+        args << QStringLiteral("--all-proxy=%1").arg(proxy);
+
     m_proc = new QProcess(this);
-    connect(m_proc, &QProcess::readyReadStandardOutput, this, &DownloadDialog::onConvertOutput);
-    /* stderr 也要接：sync_maps.sh 的失败原因（缺命令/缺工具）全走 stderr，
-     * 不接的话日志只剩一个干巴巴的退出码（2026-11-15 排查 127 时踩到）。 */
+    connect(m_proc, &QProcess::readyReadStandardOutput, this, &DownloadDialog::onAria2Output);
     connect(m_proc, &QProcess::readyReadStandardError, this, [this]() {
         if (m_proc) m_log->append(QString::fromLocal8Bit(m_proc->readAllStandardError()));
     });
     connect(m_proc, QOverload<int, QProcess::ExitStatus>::of(&QProcess::finished),
-            this, &DownloadDialog::onConvertFinished);
-    m_proc->setWorkingDirectory(m_repo);
-    /* 把 exe 所在目录告诉 sync_maps.sh（SKEDADDLE_BIN）：构建树可能叫
-     * build_rel 等非标准名，脚本靠它找到转换工具（2026-11-15）。 */
-    const QString appDir = QCoreApplication::applicationDirPath();
-    if (QFile::exists(appDir + QStringLiteral("/skedaddle_graph_extract.exe"))
-        || QFile::exists(appDir + QStringLiteral("/skedaddle_graph_extract"))) {
-        QProcessEnvironment pe = QProcessEnvironment::systemEnvironment();
-        pe.insert(QStringLiteral("SKEDADDLE_BIN"), toPosixPath(appDir));
-        m_proc->setProcessEnvironment(pe);
+            this, &DownloadDialog::onBatchFinished);
+
+    logLine(trd("批量下载启动：%1 个地区，3 省并行，每省 4 连接").arg(m_batchTotal));
+    m_proc->start(exe, args);
+}
+
+void DownloadDialog::onBatchFinished(int code, QProcess::ExitStatus st)
+{
+    if (m_proc) { m_proc->deleteLater(); m_proc = nullptr; }
+
+    int success = 0, fail = 0;
+    for (const DownloadTask &t : m_queue) {
+        if (QFile::exists(t.target) && QFileInfo(t.target).size() > 0)
+            success++;
+        else
+            fail++;
     }
-    m_proc->start(findBash(),
-                 QStringList() << toPosixPath(m_repo + "/scripts/sync_maps.sh"));
-    logLine(trd("运行 sync_maps.sh（转换 + 建地名库 + 地标表）…"));
-}
 
-void DownloadDialog::onConvertOutput()
-{
-    if (m_proc) m_log->append(QString::fromLocal8Bit(m_proc->readAllStandardOutput()));
-}
-
-void DownloadDialog::onConvertFinished(int code, QProcess::ExitStatus)
-{
-    setBusy(false);                      /* 转换结束：按钮恢复可用（成功/失败都恢复） */
-    if (code == 0) {
-        m_log->append(QString::fromUtf8(i18n_tr("转换完成 ✓ 地图已就绪。")));
-        refreshStatus();                 /* 刚转换的省翻成「✓地图已就绪」 */
-        if (m_onFinished) m_onFinished(m_dlName);
-        // 生成等高线（如果用户勾选了）
-        if (m_contourCb && m_contourCb->isChecked()) {
-            runContoursGeneration();
-        }
+    m_prog->setValue(100);
+    if (st == QProcess::CrashExit || code != 0) {
+        logLine(trd("批量下载中断（exit %1）：成功 %2 / 失败 %3，进度已保留。").arg(code).arg(success).arg(fail));
     } else {
-        m_log->append(QString::fromUtf8(i18n_tr("转换失败（exit %1）。可在终端手动运行 scripts/sync_maps.sh 查看详情。")).arg(code));
+        logLine(trd("批量下载完成：成功 %1 / 失败 %2").arg(success).arg(fail));
     }
+
+    m_queue.clear();
+    m_queueRunning = false;
+    m_dl->setEnabled(true);
+    refreshStatus();
+    logLine(trd("全部下载完成 ✓"));
 }
 
-/* 运行等高线生成（若工具可用）*/
-void DownloadDialog::runContoursGeneration()
+void DownloadDialog::processNextInQueue()
 {
-    // 省目录路径：sync_maps 可能用 <leaf>-latest 作为目录名
-    QString provDir = m_repo + "/products/graph/" + m_dlName;
-    if (!QDir(provDir).exists()) {
-        QString alt = provDir + "-latest";
-        if (QDir(alt).exists()) provDir = alt;
-    }
-    
-    // 用 skedaddle_pbf_info 获取 PBF 的 bbox
-    QString pbfPath = m_sources + "/" + m_dlName + "-latest.osm.pbf";
-    if (!QFile::exists(pbfPath)) {
-        m_log->append(QString::fromUtf8(i18n_tr("  [等高线] PBF 文件不存在，跳过生成。")));
+    if (m_queue.isEmpty()) {
+        m_queueRunning = false;
+        m_dl->setEnabled(true);
+        m_prog->setValue(0);
+        logLine(trd("全部下载完成 ✓"));
+        refreshStatus();
         return;
     }
-    
-    // 检查 skedaddle_pbf_info 工具是否存在（构建产物在 build/ 顶层，历史曾在 build/tools/，两者都探）
-    QString pbfInfo = m_repo + "/build/skedaddle_pbf_info.exe";
-    if (!QFile::exists(pbfInfo))
-        pbfInfo = m_repo + "/build/tools/pbf_info.exe";
-    if (!QFile::exists(pbfInfo)) {
-        m_log->append(QString::fromUtf8(i18n_tr("  [等高线] skedaddle_pbf_info 工具未编译，跳过生成。")));
-        return;
-    }
-    
-    QProcess proc;
-    proc.setWorkingDirectory(m_repo);
-    proc.start(pbfInfo, QStringList() << pbfPath);
-    if (!proc.waitForFinished(5000)) {
-        m_log->append(QString::fromUtf8(i18n_tr("  [等高线] skedaddle_pbf_info 运行超时，跳过生成。")));
-        return;
-    }
-    
-    // 解析输出，寻找 "bbox_observed"（由 skedaddle_pbf_info 输出）
-    QByteArray out = proc.readAllStandardOutput();
-    QList<QByteArray> lines = out.split('\n');
-    double lat0 = 0.0, lon0 = 0.0, lat1 = 0.0, lon1 = 0.0;
-    bool found = false;
-    for (const QByteArray &line : lines) {
-        if (line.startsWith("bbox_observed")) {
-            QList<QByteArray> parts = line.split(' ');
-            if (parts.size() >= 6) {
-                lat0 = parts[2].toDouble() / 1e9;
-                lon0 = parts[3].toDouble() / 1e9;
-                lat1 = parts[4].toDouble() / 1e9;
-                lon1 = parts[5].toDouble() / 1e9;
-                found = true;
-                break;
-            }
-        }
-    }
-    if (!found) {
-        m_log->append(QString::fromUtf8(i18n_tr("  [等高线] 无法从 PBF 提取 bbox，跳过生成。")));
-        return;
-    }
-    m_log->append(QString::fromUtf8(i18n_tr("  [等高线] 区域范围：%1,%2 – %3,%4"))
-                  .arg(lat0, 0, 'f', 4).arg(lon0, 0, 'f', 4)
-                  .arg(lat1, 0, 'f', 4).arg(lon1, 0, 'f', 4));
-    
-    // 首先检查是否已存在该区域的等高线文件（避免重复生成）
-    QString contPath = provDir + "/" + m_dlName + "_contours.bin";
-    if (!QFile::exists(contPath)) contPath = provDir + "/contours.bin";  // 旧命名回退
-    if (QFile::exists(contPath)) {
-        m_log->append(QString::fromUtf8(i18n_tr("  [等高线] 检测到已存在 %1，跳过生成。")).arg(contPath));
-        return;
-    }
-    
-    // 创建 SRTM 缓存目录（在项目根下）
-    QString srtmDir = m_repo + "/srtm_cache";
-    if (!QDir().mkpath(srtmDir)) {
-        m_log->append(QString::fromUtf8(i18n_tr("  [等高线] 无法创建 SRTM 缓存目录，跳过生成。")));
-        return;
-    }
-    
-    // 检查 bbox 覆盖的 SRTM 瓦片，判断是否全部已存在
-    int tlat_lo = (int)std::floor(lat0), tlat_hi = (int)std::floor(lat1);
-    int tlon_lo = (int)std::floor(lon0), tlon_hi = (int)std::floor(lon1);
-    int totalTiles = 0, existingTiles = 0;
-    for (int tlat = tlat_lo; tlat <= tlat_hi; tlat++) {
-        for (int tlon = tlon_lo; tlon <= tlon_hi; tlon++) {
-            totalTiles++;
-            QString ns = (tlat >= 0) ? "N" : "S";
-            QString ew = (tlon >= 0) ? "E" : "W";
-            QString tileName = QString("%1%2%3%4.hgt")
-                                  .arg(ns).arg(abs(tlat), 2, 10, QChar('0'))
-                                  .arg(ew).arg(abs(tlon), 3, 10, QChar('0'));
-            QString tilePath = srtmDir + "/" + tileName;
-            if (QFile::exists(tilePath) && QFileInfo(tilePath).size() > 1000) {
-                existingTiles++;
-            }
-        }
-    }
-    
-    // 瓦片去重：仅当 existingTiles < totalTiles 才在下方追加 --download（见后文）
 
-    
-    QString contourExe = m_repo + "/build/skedaddle_gen_contours.exe";
-    if (!QFile::exists(contourExe)) {
-        m_log->append(QString::fromUtf8(i18n_tr("  [等高线] skedaddle_gen_contours 工具未编译，跳过生成。")));
-        return;
-    }
-    
-    if (existingTiles == totalTiles) {
-        // 所有需要的 SRTM 瓦片都已存在，跳过下载，只生成等高线
-        m_log->append(QString::fromUtf8(i18n_tr("  [等高线] 区域内 %1 张 SRTM 瓦片已全部存在，仅生成等高线。")).arg(totalTiles));
-        // 不传 --download 参数，直接使用已有的瓦片生成
-    } else if (existingTiles > 0) {
-        m_log->append(QString::fromUtf8(i18n_tr("  [等高线] 区域内 %1/%2 张 SRTM 瓦片已存在，自动下载缺失的瓦片。")).arg(existingTiles).arg(totalTiles));
-    }
-    
-    // 构造命令：等高线文件按区域命名（<name>_contours.bin 等）
-    QString bboxStr = QString("%1,%2,%3,%4").arg(lat0).arg(lon0).arg(lat1).arg(lon1);
-    QStringList args;
-    args << "--out-dir=" + provDir
-         << "--hgt-dir=" + srtmDir
-         << "--prefix=" + m_dlName
-         << "--bbox=" + bboxStr
-         << "--interval=20"
-         << "--index=100";
+    DownloadTask t = m_queue.takeFirst();
+    m_dlName   = t.name;
+    m_target   = t.target;
+    m_dlUrl    = t.url;
+    m_retries  = 0;
+    m_noRange  = false;
+    abortSegs();
+    setBusy(true);
 
-    // 只有当有缺失瓦片时才添加 --download 参数
-    if (existingTiles < totalTiles) {
-        args << "--download";  // 自动下载缺失瓦片
-    }
-    
-    QProcess genProc;
-    genProc.setWorkingDirectory(m_repo);
-    genProc.start(contourExe, args);
-    connect(&genProc, &QProcess::readyReadStandardOutput,
-            [this, &genProc]() {
-                m_log->append(QString::fromUtf8(i18n_tr("  [等高线] %1")).arg(
-                    QString::fromLocal8Bit(genProc.readAllStandardOutput()).trimmed()));
-            });
-    connect(&genProc, &QProcess::readyReadStandardError,
-            [this, &genProc]() {
-                m_log->append(QString::fromUtf8(i18n_tr("  [等高线]⚠ %1")).arg(
-                    QString::fromLocal8Bit(genProc.readAllStandardError()).trimmed()));
-            });
-    if (!genProc.waitForFinished(120000)) {  // 2 分钟超时
-        m_log->append(QString::fromUtf8(i18n_tr("  [等高线] 生成超时（2 分钟），已强制停止。")));
-        genProc.kill();
+    logLine(trd("开始下载：%1 → %2（剩余 %3 个）").arg(t.name).arg(t.target).arg(m_queue.size()));
+
+    /* 本地已有完整 pbf → 比对远端是否有更新 */
+    if (QFile::exists(m_target) && QFileInfo(m_target).size() > 0) {
+        QNetworkRequest req(m_dlUrl);
+        applyTransferTimeout(req);
+        QNetworkReply *r = m_nam->head(req);
+        connect(r, &QNetworkReply::finished, this, [this, r]() { onHeadFinished(r); });
         return;
     }
-    int rc = genProc.exitCode();
-    if (rc == 0) {
-        m_log->append(QString::fromUtf8(i18n_tr("  [等高线] 生成完成 ✓ 地图目录已包含等高线数据。")));
-    } else {
-        m_log->append(QString::fromUtf8(i18n_tr("  [等高线] 生成失败（exit %1）。可在命令行手动运行：%2 %3"))
-                      .arg(rc).arg(QFileInfo(contourExe).fileName()).arg(args.join(" ")));
-    }
+
+    downloadNow();
+}
+
+void DownloadDialog::onCurrentTaskDone()
+{
+    refreshStatus();
+    setBusy(false);
+    m_prog->setValue(0);
+    logLine(trd("  → 完成：%1").arg(m_dlName));
+    /* 短暂延迟后处理下一个 */
+    QTimer::singleShot(500, this, [this]() { processNextInQueue(); });
+}
+
+void DownloadDialog::onCurrentTaskFailed()
+{
+    setBusy(false);
+    m_prog->setValue(0);
+    logLine(trd("  → 失败：%1").arg(m_dlName));
+    /* 失败也继续下一个 */
+    QTimer::singleShot(500, this, [this]() { processNextInQueue(); });
 }
 
 void DownloadDialog::retranslateUi()
 {
     setWindowTitle(trd("下载地图（全球可下载区域 · Geofabrik）"));
-    if (m_tree) m_tree->setHeaderLabel(trd("可下载区域（✓已就绪 ⤓待转换 ·未下载）"));
-    if (m_info) {
-        QTreeWidgetItem *sel = m_tree ? m_tree->currentItem() : nullptr;
-        if (sel && !sel->data(0, ROLE_PATH).toString().isEmpty())
-            onSelChanged();   /* 重算选中项信息行（走 i18n） */
-        else
-            m_info->setText(trd("选择左侧一个地区，查看下载链接并下载。"));
-    }
-    if (m_dl)        m_dl->setText(trd("下载并转换"));
+    if (m_tree) m_tree->setHeaderLabel(trd("可下载区域（✓已下载 ·未下载）"));
+    if (m_info) onSelChanged();
+    if (m_dl)        m_dl->setText(trd("下载"));
     if (m_copy)      m_copy->setText(trd("复制下载链接"));
     if (m_close)     m_close->setText(trd("关闭"));
-    if (m_contourCb) m_contourCb->setText(trd("同时生成 SRTM 等高线"));
-    refreshStatus();   /* 重画整棵树（叶子/枝名 + ✓/· 后缀） */
+    refreshStatus();
 }

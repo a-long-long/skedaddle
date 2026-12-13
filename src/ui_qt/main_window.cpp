@@ -993,6 +993,30 @@ void MainWindow::handleKey(int key)
     case Qt::Key_BracketLeft:
         app_set_font_size(m_a, m_a->font_size - 1); m_a->need_redraw = 1;
         break;
+    case Qt::Key_Left:
+        mv_pan_pixels(&m_a->view,  60, 0);
+        m_a->interacting = 1;
+        m_a->interact_until_ms = sk_now_ms() + 200;
+        m_a->need_redraw = 1;
+        break;
+    case Qt::Key_Right:
+        mv_pan_pixels(&m_a->view, -60, 0);
+        m_a->interacting = 1;
+        m_a->interact_until_ms = sk_now_ms() + 200;
+        m_a->need_redraw = 1;
+        break;
+    case Qt::Key_Up:
+        mv_pan_pixels(&m_a->view, 0,  60);
+        m_a->interacting = 1;
+        m_a->interact_until_ms = sk_now_ms() + 200;
+        m_a->need_redraw = 1;
+        break;
+    case Qt::Key_Down:
+        mv_pan_pixels(&m_a->view, 0, -60);
+        m_a->interacting = 1;
+        m_a->interact_until_ms = sk_now_ms() + 200;
+        m_a->need_redraw = 1;
+        break;
     case Qt::Key_O:
         m_a->show_contours = !m_a->show_contours;
         if (m_contourAct) m_contourAct->setChecked(m_a->show_contours);

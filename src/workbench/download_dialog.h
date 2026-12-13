@@ -25,6 +25,13 @@ struct GeoRegion {
     QVector<GeoRegion> kids;
 };
 
+/* 下载队列任务：用户可多选叶子，逐省排队下载（每省内部 4 线程并行）。 */
+struct DownloadTask {
+    QString name;      /* 省名（如 gansu） */
+    QString url;       /* 完整下载 URL */
+    QString target;    /* 落盘路径（sources/<name>-latest.osm.pbf） */
+};
+
 class DownloadDialog : public QDialog {
 public:
     /* sourcesDir：项目的 sources/ 目录（PBF 落盘处）；
@@ -84,30 +91,34 @@ public:
     QString aria2ProxyArg() const;
     int    m_lastAriaPct = -1;           /* aria2 进度去抖（只刷变化的百分比） */
 
+    /* ---- 多任务队列下载（2026-12-12）----
+     * 用户在树中多选叶子后点「下载」。
+     * aria2 可用时：批量模式（-i 列表文件 + --max-concurrent-downloads=3），
+     *   aria2 内部管理多省并行，一次进程调用搞定全部。
+     * 无 aria2 时：逐省串行队列（Qt 4 段并行回退）。 */
+    QVector<DownloadTask> m_queue;        /* 待下载队列 */
+    bool m_queueRunning = false;           /* 是否正在处理队列 */
+    int  m_batchTotal = 0;                 /* 批量模式：总省份数 */
+    int  m_batchDone = 0;                  /* 批量模式：已完成数 */
+    void startQueueDownload();            /* 从选中叶子构建队列并启动 */
+    void processNextInQueue();            /* 串行模式：取出下一个任务并开始下载 */
+    void startBatchDownload();            /* aria2 批量模式：一次进程下载全部 */
+    void onBatchFinished(int code, QProcess::ExitStatus st);
+    void onCurrentTaskDone();             /* 当前任务完成 → 取下一个 */
+    void onCurrentTaskFailed();           /* 当前任务失败 → 记录并取下一个 */
+
 private:
-    /* 单省地图三态。判据是 **manifest.txt**：extractor 把全部文件落盘成功后
-     * 才写它，所以只有它才能证明"能出图"。
-     * ★ 2026-11-16 修：以前"products/graph/<名> 目录存在 **或** sources 里
-     *   有 <名>-latest.osm.pbf"就算已下载，于出现两种假"已就绪"：
-     *   ① 目录被清空/半途失败（没有 manifest）——树标 ✓、点下载报"已是最新"
-     *      直接跳过，用户永远得不到地图；
-     *   ② 只有源 pbf 没转换——那只是原料，UI 却报"地图已就绪"。
-     *   现在 pbf 只算 PbfOnly，UI 明示"待转换"，点「下载并转换」会直接补转换。 */
-    enum class RegionState { Absent, PbfOnly, Ready };
+    /* 单省地图两态（2026-12-12：移除转换功能，只看 PBF 文件是否存在）。 */
+    enum class RegionState { Absent, Downloaded };
 
-    /* 判定某 geofabrik 路径（叶子）的三态。枝（path 空）恒返回 Absent。 */
+    /* 判定某 geofabrik 路径（叶子）的两态。枝（path 空）恒返回 Absent。 */
     RegionState regionState(const QString &path) const;
-    /* 兼容旧调用点：只有"产物就绪"才算已下载（pbf 存在不算）。 */
     bool regionDownloaded(const QString &path) const
-    { return regionState(path) == RegionState::Ready; }
+    { return regionState(path) == RegionState::Downloaded; }
 
-    /* 本地已有 pbf 且无需（或无法）重新下载时：产物没就绪就直接补一次转换，
-     * 而不是记一句"跳过"然后什么都不做（2026-11-16）。 */
-    void convertExistingIfNeeded();
-
-    /* 刷新整棵树的状态标注（已就绪/待转换/未下载 + 枝节点子区域计数）。 */
+    /* 刷新整棵树的状态标注（已下载/未下载 + 枝节点子区域计数）。 */
     void refreshStatus();
-    /* 递归刷新单个节点；返回 (叶子总数, 已就绪叶子数)，供父节点汇总。 */
+    /* 递归刷新单个节点；返回 (叶子总数, 已下载叶子数)，供父节点汇总。 */
     QPair<int,int> refreshItem(QTreeWidgetItem *it);
 
     void onSelChanged();
@@ -146,12 +157,9 @@ private:
     bool loadMeta(QVector<Seg> *segs, qint64 *total,
                   QString *lm, QString *etag) const;
     void clearPart();                           /* 删 .part 与 .part.meta */
-    void startConvert();                        /* 下载定稿后触发 sync_maps.sh */
     void setBusy(bool b);
     void logLine(const QString &s);
     void copyUrl();
-    void onConvertFinished(int code, QProcess::ExitStatus st);
-    void onConvertOutput();
 
 private:
     void           fillTree(QTreeWidgetItem *parent, const QVector<GeoRegion> &rs);
@@ -159,7 +167,6 @@ private:
     QString        currentPath() const;   /* 选中叶子的 geofabrik 路径（枝为空） */
     QString        currentUrl()  const;   /* 完整下载 URL */
     QString        currentName() const;   /* 文件名（不含扩展名），如 gansu */
-    void           runContoursGeneration(); /* 生成等高线（若 m_contourCb 勾选） */
 
     QTreeWidget   *m_tree  = nullptr;
     QLabel        *m_info  = nullptr;
@@ -168,7 +175,6 @@ private:
     QTextEdit     *m_log   = nullptr;
     QPushButton   *m_dl    = nullptr;
     QPushButton   *m_copy  = nullptr;
-    QCheckBox          *m_contourCb = nullptr;  /* "同时生成 SRTM 等高线" 勾选框 */
     QPushButton   *m_close = nullptr;
 
     QNetworkAccessManager *m_nam   = nullptr;

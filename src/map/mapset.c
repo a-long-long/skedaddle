@@ -693,9 +693,54 @@ static int src_open_from_nm(MapSrc *s, const char *nm_path)
      * 延迟加载；探针不参与路由/渲染。 */
     memset(&s->tiles_probe, 0, sizeof(s->tiles_probe));
     s->has_tiles_probe = 0;
+    s->data_bbox_valid = 0;
     if (nm_disp_load_nmbin(nm, "tiles.bin", &s->tiles_probe) == 0) {
         if (tiles_index_ok(&s->tiles_probe)) {
             s->has_tiles_probe = 1;
+            /* 自适应 tile：扫描 tiles.bin，计算有边数据 tile 的外接矩形（e7） */
+            const uint8_t *td = s->tiles_probe.data;
+            uint32_t tminx = sk_get_u32(td + TF_EDGE_OFF);
+            uint32_t tminy = sk_get_u32(td + TF_EDGE_CNT);
+            uint32_t tnx   = sk_get_u32(td + SK_TILE_REC_BYTES + TF_EDGE_OFF);
+            uint32_t tny   = sk_get_u32(td + SK_TILE_REC_BYTES + TF_EDGE_CNT);
+            if (tnx > 0 && tny > 0 &&
+                (uint64_t)tnx * tny <= s->tiles_probe.hdr.rec_count - 2) {
+                /* 找有边 tile 的 min/max tx,ty */
+                int32_t min_tx = (int32_t)tnx, max_tx = -1;
+                int32_t min_ty = (int32_t)tny, max_ty = -1;
+                for (uint32_t ty = 0; ty < tny; ty++) {
+                    for (uint32_t tx = 0; tx < tnx; tx++) {
+                        size_t k = (size_t)(ty * tnx + tx);
+                        uint32_t off = (2 + k) * SK_TILE_REC_BYTES;
+                        size_t total_bytes = (size_t)s->tiles_probe.hdr.rec_count * s->tiles_probe.hdr.rec_size;
+                        if (off + 8 > total_bytes) continue;
+                        uint32_t cnt = sk_get_u32(td + off + 4);
+                        if (cnt > 0) {
+                            if ((int32_t)tx < min_tx) min_tx = (int32_t)tx;
+                            if ((int32_t)tx > max_tx) max_tx = (int32_t)tx;
+                            if ((int32_t)ty < min_ty) min_ty = (int32_t)ty;
+                            if ((int32_t)ty > max_ty) max_ty = (int32_t)ty;
+                        }
+                    }
+                }
+                if (max_tx >= 0) {
+                    /* tile 坐标 → 经纬度（e7）。
+                     * tile (tx,ty) 的西北角墨卡托坐标 = ((tminx+tx)/Z, (tminy+ty)/Z) */
+                    double Z = (double)(1u << SK_TILE_Z);
+                    double wx0 = (tminx + min_tx) / Z;
+                    double wy0 = (tminy + min_ty) / Z;
+                    double wx1 = (tminx + max_tx + 1) / Z;
+                    double wy1 = (tminy + max_ty + 1) / Z;
+                    double lat0, lon0, lat1, lon1;
+                    sk_mercator_inv(wx0, wy0, &lat0, &lon0);  /* 西北角 */
+                    sk_mercator_inv(wx1, wy1, &lat1, &lon1);   /* 东南角 */
+                    s->data_bbox[0] = (int32_t)(lat1 * 1e7);   /* s = 南 */
+                    s->data_bbox[1] = (int32_t)(lon0 * 1e7);   /* w = 西 */
+                    s->data_bbox[2] = (int32_t)(lat0 * 1e7);    /* n = 北 */
+                    s->data_bbox[3] = (int32_t)(lon1 * 1e7);    /* e = 东 */
+                    s->data_bbox_valid = 1;
+                }
+            }
         } else {
             nmbin_close(&s->tiles_probe);
         }
@@ -1452,7 +1497,7 @@ int mapset_load(MapSet *ms, const char *graph_dir)
     /* PBF 显示层后台解码：建锁 + 初始空闲任务槽（job_prov=-1 表示无在途）。 */
     ms->dmap_mtx = sk_mutex_create();
     ms->routing_mtx = sk_mutex_create();
-    ms->job_prov = -1;
+    for (int q = 0; q < MS_WORKER_CAP; q++) ms->job_prov[q] = -1;
 
     /* 2a-2：.nm 单文件——graph_dir 直接就是 products/maps/<省>.nm */
     char p[4096];
@@ -1490,7 +1535,7 @@ int mapset_load(MapSet *ms, const char *graph_dir)
         memset(ms, 0, sizeof(*ms));
         ms->dmap_mtx = sk_mutex_create();
         ms->routing_mtx = sk_mutex_create();
-        ms->job_prov = -1;
+        for (int q = 0; q < MS_WORKER_CAP; q++) ms->job_prov[q] = -1;
     }
 
     /* 单省目录：下面直接有 nodes.bin */
@@ -1607,6 +1652,16 @@ static void dmap_worker(void *arg);
  * 方向分解成北/东两个分量后分别加到四条边上。这样"前方 1 屏"在任意
  * 航向下都表示同样的地面距离，而不是经度上被 cos(lat) 放大/缩小。
  * 无方向（dir<0 或 ahead<=0）时退回旧的对称边距语义。 */
+void mapset_set_route_samples(MapSet *ms, const int32_t *latlon, int n)
+{
+    if (!ms) return;
+    ms->route_n = 0;
+    if (!latlon || n <= 0) return;
+    if (n > MS_ROUTE_SAMPLES) n = MS_ROUTE_SAMPLES;
+    memcpy(ms->route_samp, latlon, (size_t)n * 2 * sizeof(int32_t));
+    ms->route_n = n;
+}
+
 void mapset_prefetch_bbox(const int32_t vb[4], const MapPrefetch *pf, int32_t out[4])
 {
     double dlat = ((double)vb[2] - (double)vb[0]) * 1e-7;
@@ -1651,7 +1706,16 @@ void mapset_prefetch_bbox(const int32_t vb[4], const MapPrefetch *pf, int32_t ou
 }
 
 /* 轻量判断：探针索引在展开视口覆盖的 Z14 tile 里是否至少有一条边。
- * 无探针返回 1（不改变旧 bbox 行为）。 */
+ * 无探针返回 1（不改变旧 bbox 行为）。
+ *
+ * 设计原则（2026-12-13 修陕西↔四川/山西边角误判）：
+ * bbox 相交本身就是"视口盖到了该省矩形范围"的强信号。探针只用于排除
+ * "整省 tiles.bin 全空"的极端情况，不能对边角覆盖的省一票否决——边缘空
+ * tile（省界山区/湖泊/无人区）非常常见，误排除的体验损失（该省不加载）
+ * 远大于误放行的代价（多解一省几 MB 内存）。
+ *
+ * 因此扫描范围从"视口 clamp 后 tile"扩展为"向外再扩 2 圈 tile"（≈±0.02°），
+ * 覆盖"视口边缘空 tile 旁边就是有数据 tile"的常见场景。 */
 static int tiles_probe_view_has_data(const MapSrc *s, const int32_t eb[4])
 {
     if (!s->has_tiles_probe || !s->tiles_probe.data ||
@@ -1672,6 +1736,13 @@ static int tiles_probe_view_has_data(const MapSrc *s, const int32_t eb[4])
     int tx_hi = (int)(fmax(wxa, wxb) * Z);
     int ty_lo = (int)(fmin(wya, wyb) * Z);
     int ty_hi = (int)(fmax(wya, wyb) * Z);
+
+    /* 向外扩 2 圈 tile（≈±0.02°），覆盖边缘空 tile 旁边有数据的常见场景 */
+    const int PAD = 2;
+    tx_lo -= PAD; ty_lo -= PAD;
+    tx_hi += PAD; ty_hi += PAD;
+
+    /* clamp 到省 tile 网格范围 */
     if (tx_lo < (int)minx) tx_lo = (int)minx;
     if (ty_lo < (int)miny) ty_lo = (int)miny;
     if (tx_hi > (int)(minx + nx - 1)) tx_hi = (int)(minx + nx - 1);
@@ -1706,6 +1777,57 @@ void mapset_set_view_prefetch(MapSet *ms, const int32_t vb[4],
                               const MapPrefetch *pf)
 {
     if (!ms || ms->n == 0) return;
+
+    /* ---- 轨迹感知预取（2026-12-13）----
+     * 记录当前视口中心（e7）到环形缓冲，拟合速度向量，
+     * 按速度动态调整 ahead：速度越快，前方预取越远。
+     * 速度计算：取最近 4 帧的质心位移 / 时间差。 */
+    {
+        int32_t c_lat = (int32_t)(((int64_t)vb[0] + vb[2]) / 2);
+        int32_t c_lon = (int32_t)(((int64_t)vb[1] + vb[3]) / 2);
+        uint64_t now = sk_now_ms();
+        int idx = ms->traj_head;
+        ms->traj_latlon[idx * 2]     = c_lat;
+        ms->traj_latlon[idx * 2 + 1] = c_lon;
+        ms->traj_ms[idx] = now;
+        ms->traj_head = (ms->traj_head + 1) % MS_TRAJ_CAP;
+        if (ms->traj_n < MS_TRAJ_CAP) ms->traj_n++;
+
+        /* 从轨迹拟合速度，动态覆盖 pf->ahead */
+        if (ms->traj_n >= 4 && pf) {
+            int tail_start = (ms->traj_head - ms->traj_n + MS_TRAJ_CAP) % MS_TRAJ_CAP;
+            int recent_start = (tail_start + ms->traj_n - 4 + MS_TRAJ_CAP) % MS_TRAJ_CAP;
+            int first = recent_start;
+            int last  = (recent_start + 3) % MS_TRAJ_CAP;
+            int64_t dlat = (int64_t)ms->traj_latlon[last * 2] - (int64_t)ms->traj_latlon[first * 2];
+            int64_t dlon = (int64_t)ms->traj_latlon[last * 2 + 1] - (int64_t)ms->traj_latlon[first * 2 + 1];
+            uint64_t dt_ms = ms->traj_ms[last] - ms->traj_ms[first];
+            if (dt_ms >= 200 && dt_ms < 5000) {
+                double v_lat_deg_per_ms = (double)dlat / 1e7 / (double)dt_ms;
+                double v_lon_deg_per_ms = (double)dlon / 1e7 / (double)dt_ms;
+                double vb_dlat_deg = (vb[2] - vb[0]) * 1e-7;
+                if (vb_dlat_deg < 0.001) vb_dlat_deg = 0.001;
+                double v_screens_per_ms = fabs(v_lat_deg_per_ms) / vb_dlat_deg;
+                /* 速度补偿：每 0.001 屏/ms 加 0.5 屏前方 */
+                double speed_ahead = pf->ahead + v_screens_per_ms * 500.0;
+                if (speed_ahead > 3.0) speed_ahead = 3.0;
+                if (speed_ahead < 0.5) speed_ahead = 0.5;
+                if (v_screens_per_ms > 0.0005) {
+                    if (pf->dir_deg < 0.0 && (fabs(v_lat_deg_per_ms) > 1e-7 ||
+                                              fabs(v_lon_deg_per_ms) > 1e-7)) {
+                        double heading = atan2(v_lon_deg_per_ms, v_lat_deg_per_ms) * 180.0 / M_PI;
+                        if (heading < 0) heading += 360.0;
+                        MapPrefetch dyn_pf = *pf;
+                        dyn_pf.dir_deg = heading;
+                        dyn_pf.ahead = speed_ahead;
+                        mapset_set_view_prefetch(ms, vb, &dyn_pf);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
     /* 一旦用户开始滚轮/拖动缩放，后续新进省的显示层改走后台线程。
      * 只置一次，之后即使交互态结束也保持异步，避免“松手后补一帧
      * 同步解压 8 个省 ⇒ 10 秒白屏”的老问题。 */
@@ -1718,16 +1840,49 @@ void mapset_set_view_prefetch(MapSet *ms, const int32_t vb[4],
      * 让即将滚入的相邻省/瓦片提前打开，也覆盖吸附/导航预览。 */
     int32_t eb[4];
     mapset_prefetch_bbox(vb, pf, eb);
+
+    /* ---- 沿路线预取：把路线采样点的 bbox 合并进展开视口 ---- */
+    if (ms->route_n > 0) {
+        int32_t pad = (int32_t)(0.2 * 1e7);  /* 每个采样点周围 ±0.2° */
+        for (int r = 0; r < ms->route_n; r++) {
+            int32_t rlat = ms->route_samp[r * 2];
+            int32_t rlon = ms->route_samp[r * 2 + 1];
+            if (rlat - pad < eb[0]) eb[0] = rlat - pad;
+            if (rlon - pad < eb[1]) eb[1] = rlon - pad;
+            if (rlat + pad > eb[2]) eb[2] = rlat + pad;
+            if (rlon + pad > eb[3]) eb[3] = rlon + pad;
+        }
+    }
+
     /* 记下展开视口：publish 在下一帧顶部要看"这省还在不在视口"来决定是否
      * 兑现推迟的卸载（放在循环之前，本帧的 dispatch/LRU 也用得到）。 */
     memcpy(ms->view_last, eb, sizeof(ms->view_last));
 
     for (int i = 0; i < ms->n; i++) {
         MapSrc *s = &ms->srcs[i];
-        int ov = bbox_overlap(s->bbox, eb);
+        /* 自适应 tile：用 data_bbox（实际有边数据范围）替代省地理 bbox */
+        const int32_t *use_bb = s->data_bbox_valid ? s->data_bbox : s->bbox;
+        int ov = bbox_overlap(use_bb, eb);
         /* bbox 会嵌套重叠（京/津 ⊂ 冀），先用轻量 tiles.bin 探针排除
-         * “bbox 盖到但视口内没有该省边”的省，别为空白区域解整省 routing。 */
-        if (ov && s->has_tiles_probe && !tiles_probe_view_has_data(s, eb)) ov = 0;
+         * “bbox 盖到但视口内没有该省边”的省，别为空白区域解整省 routing。
+         * ★ 2026-12-13 修：探针只在"bbox 大面积相交"时才排除——
+         *   边角覆盖（重叠 < 20% 视口面积）时边缘空 tile 很常见（省界山区），
+         *   误排除的体验损失远大于误放行的解码代价。 */
+        if (ov && s->has_tiles_probe) {
+            /* 计算 bbox 重叠面积占视口面积的比例 */
+            double ov_lat0 = fmax(s->bbox[0], eb[0]);
+            double ov_lat1 = fmin(s->bbox[2], eb[2]);
+            double ov_lon0 = fmax(s->bbox[1], eb[1]);
+            double ov_lon1 = fmin(s->bbox[3], eb[3]);
+            double ov_area = (ov_lat1 - ov_lat0) * (ov_lon1 - ov_lon0);
+            double vb_area = (double)(eb[2] - eb[0]) * (double)(eb[3] - eb[1]);
+            double overlap_ratio = (vb_area > 0) ? ov_area / vb_area : 0;
+            /* 重叠面积 < 15% 视口 = 边角覆盖，跳过探针直接放行 */
+            if (overlap_ratio >= 0.15) {
+                int has_data = tiles_probe_view_has_data(s, eb);
+                if (!has_data) ov = 0;
+            }
+        }
         if (ov && !s->display_loaded) {
             /* 新进省的显示层：.nm 要解 nodes/edges（disp polyrefs 的下标空间），
              * 单省几百 ms~数秒。用户交互过之后交给后台 worker 解压，本帧先
@@ -1778,6 +1933,19 @@ void mapset_set_view_prefetch(MapSet *ms, const int32_t vb[4],
          * 预建显示层"，故 tile 路径在此被抑制。 */
         if (ov && s->display_loaded && s->has_disp_tiles && !s->pbf_display_mode) {
             src_load_disp_tiles(s, eb);
+        }
+    }
+
+    /* publish 完成后连续派发：槽位刚释放，不等下一帧，避免视口缩小后
+     * 多省排队但每帧只派一个导致部分省一直不加载。 */
+    if (published) {
+        for (int i = 0; i < ms->n; i++) {
+            MapSrc *s = &ms->srcs[i];
+            int ov = bbox_overlap(s->bbox, eb);
+            if (ov && s->nm && !s->display_loaded && !s->dmap_inflight && !s->dmap_failed) {
+                mapset_dispatch_nm_display(ms, i);
+                break;
+            }
         }
     }
 
@@ -1891,7 +2059,8 @@ int mapset_enable_pbf_display(MapSet *ms, const char *pbf_dir, int lru_cap)
     /* 预热：立即起后台解码线程（线程空转直到派发任务）。省得首进省时才 spawn，
      * 让解码在视口进省的第一帧就已在途，进一步压低感知延迟。 */
     if (ms->dmap_mtx && !ms->dmap_worker_started) {
-        sk_thread_spawn(dmap_worker, ms);
+        for (int w = 0; w < MS_WORKER_CAP; w++)
+            sk_thread_spawn(dmap_worker, ms);
         ms->dmap_worker_started = 1;
     }
     return 0;
@@ -1955,27 +2124,30 @@ int mapset_dmap_progress(const MapSet *ms, int prov)
 static int mapset_publish_display(MapSet *ms)
 {
     if (!ms->dmap_mtx) return 0;
-    sk_mutex_lock(ms->dmap_mtx);
-    if (!ms->job_done) { sk_mutex_unlock(ms->dmap_mtx); return 0; }
+    int any = 0;
+    for (int q = 0; q < MS_WORKER_CAP; q++) {
+        sk_mutex_lock(ms->dmap_mtx);
+        if (!ms->job_done[q]) { sk_mutex_unlock(ms->dmap_mtx); continue; }
 
-    int      p    = ms->job_done_prov;
-    int      kind = ms->job_kind;
-    PbfMap   res  = ms->job_result;
-    MapSrc   nm;
-    memset(&nm, 0, sizeof(nm));
-    if (kind == DMAP_JOB_NM) nm = ms->job_nm;
-    int      ok  = ms->job_ok;
-    ms->job_done = 0;
-    ms->job_kind = DMAP_JOB_NONE;
-    memset(&ms->job_result, 0, sizeof(PbfMap));   /* 缓冲所有权已交出 */
-    memset(&ms->job_nm, 0, sizeof(ms->job_nm));
-    sk_mutex_unlock(ms->dmap_mtx);
+        int      p    = ms->job_done_prov[q];
+        int      kind = ms->job_kind[q];
+        PbfMap   res  = ms->job_result[q];
+        MapSrc   nm;
+        memset(&nm, 0, sizeof(nm));
+        if (kind == DMAP_JOB_NM) nm = ms->job_nm[q];
+        int      ok  = ms->job_ok[q];
+        ms->job_done[q] = 0;
+        ms->job_kind[q] = DMAP_JOB_NONE;
+        memset(&ms->job_result[q], 0, sizeof(PbfMap));
+        memset(&ms->job_nm[q], 0, sizeof(MapSrc));
+        sk_mutex_unlock(ms->dmap_mtx);
 
     if (p < 0 || p >= ms->n) {
         if (kind == DMAP_JOB_NM) nm_display_parts_clear(&nm);
         return 1;
     }
     MapSrc *s = &ms->srcs[p];
+    const int32_t *use_bb = s->data_bbox_valid ? s->data_bbox : s->bbox;
     s->dmap_inflight = 0;                          /* 解码结束，解除 pin */
     if (kind == DMAP_JOB_NM) {
         if (ok) {
@@ -2017,7 +2189,7 @@ static int mapset_publish_display(MapSet *ms)
        用 ms->view_last 判断"还在不在视口"：publish 跑在 set_view 顶部，这里的
        view_last 是上一帧的展开视口。若这帧其实又滚回来了，最坏是多一次
        unload→下帧 src_open_files 重开，状态仍然一致（不会悬垂）。 */
-    if (s->unload_pending && !bbox_overlap(s->bbox, ms->view_last) &&
+    if (s->unload_pending && !bbox_overlap(use_bb, ms->view_last) &&
         !ms->keep_loaded) {
         s->unload_pending = 0;
         if (s->nm) {
@@ -2028,7 +2200,9 @@ static int mapset_publish_display(MapSet *ms)
             s->loaded = 0;
         }
     }
-    return 1;
+        any = 1;
+    }
+    return any;
 }
 
 /* 派发一省去后台解码：仅当没有任务在途 / 待发布 / 已失败 / 已就绪时才派发。
@@ -2042,16 +2216,19 @@ static void mapset_dispatch_display(MapSet *ms, int prov)
     if (s->dmap_from_pbf || s->dmap_failed || s->dmap_inflight) return;
 
     sk_mutex_lock(ms->dmap_mtx);
-    if (ms->job_prov >= 0 || ms->job_done) {       /* 已有在途/待发布，本帧不重复派发 */
-        sk_mutex_unlock(ms->dmap_mtx);
-        return;
+    /* 找空闲槽位 */
+    int slot = -1;
+    for (int q = 0; q < MS_WORKER_CAP; q++) {
+        if (ms->job_prov[q] < 0 && !ms->job_done[q]) { slot = q; break; }
     }
-    ms->job_prov = prov;
-    ms->job_kind = DMAP_JOB_PBF;
+    if (slot < 0) { sk_mutex_unlock(ms->dmap_mtx); return; }
+    ms->job_prov[slot] = prov;
+    ms->job_kind[slot] = DMAP_JOB_PBF;
     s->dmap_inflight = 1;
-    s->dmap_progress = 0;       /* 解码开始，进度从 0 爬升 */
+    s->dmap_progress = 0;
     if (!ms->dmap_worker_started) {
-        sk_thread_spawn(dmap_worker, ms);
+        for (int w = 0; w < MS_WORKER_CAP; w++)
+            sk_thread_spawn(dmap_worker, ms);
         ms->dmap_worker_started = 1;
     }
     sk_mutex_unlock(ms->dmap_mtx);
@@ -2067,16 +2244,18 @@ static void mapset_dispatch_nm_display(MapSet *ms, int prov)
     if (!s->nm || s->display_loaded || s->dmap_inflight || s->dmap_failed) return;
 
     sk_mutex_lock(ms->dmap_mtx);
-    if (ms->job_prov >= 0 || ms->job_done) {
-        sk_mutex_unlock(ms->dmap_mtx);
-        return;
+    int slot = -1;
+    for (int q = 0; q < MS_WORKER_CAP; q++) {
+        if (ms->job_prov[q] < 0 && !ms->job_done[q]) { slot = q; break; }
     }
-    ms->job_prov = prov;
-    ms->job_kind = DMAP_JOB_NM;
+    if (slot < 0) { sk_mutex_unlock(ms->dmap_mtx); return; }
+    ms->job_prov[slot] = prov;
+    ms->job_kind[slot] = DMAP_JOB_NM;
     s->dmap_inflight = 1;
     s->dmap_progress = 0;
     if (!ms->dmap_worker_started) {
-        sk_thread_spawn(dmap_worker, ms);
+        for (int w = 0; w < MS_WORKER_CAP; w++)
+            sk_thread_spawn(dmap_worker, ms);
         ms->dmap_worker_started = 1;
     }
     sk_mutex_unlock(ms->dmap_mtx);
@@ -2118,9 +2297,15 @@ static void dmap_worker(void *arg)
         sk_sleep_ms(4);
         sk_mutex_lock(ms->dmap_mtx);
         if (ms->dmap_quit) { sk_mutex_unlock(ms->dmap_mtx); break; }
-        int p = ms->job_prov;
-        int kind = ms->job_kind;
-        int have = (p >= 0 && !ms->job_done);
+        /* 找一个有任务且未完成的槽位 */
+        int slot = -1, p = -1, kind = 0;
+        for (int q = 0; q < MS_WORKER_CAP; q++) {
+            if (ms->job_prov[q] >= 0 && !ms->job_done[q]) {
+                slot = q; p = ms->job_prov[q]; kind = ms->job_kind[q];
+                break;
+            }
+        }
+        int have = (slot >= 0);
         sk_mutex_unlock(ms->dmap_mtx);
         if (!have) continue;
 
@@ -2130,9 +2315,6 @@ static void dmap_worker(void *arg)
         if (kind == DMAP_JOB_NM && p < ms->n) {
             MapSrc *s = &ms->srcs[p];
             if (s->nm) {
-                /* 只让 worker 写这份临时 MapSrc；nm/name 是只读身份。
-                 * src_load_display_nm 成功时把 nodes/edges/... 所有权放进来，
-                 * 失败时它已自行 close；成功结果由 publish 移交真实 src。 */
                 nm.nm = s->nm;
                 snprintf(nm.name, sizeof(nm.name), "%s", s->name);
                 ok = (src_load_display_nm(&nm) == 0);
@@ -2152,29 +2334,20 @@ static void dmap_worker(void *arg)
         }
 
         sk_mutex_lock(ms->dmap_mtx);
-        if (ms->dmap_quit) {            /* 让出：放弃这次结果，不发布 */
-            /* ★ 2026-11-16 修泄漏：原来写的是 `if (!ok) pbfmap_free(&m)`，
-             *   条件反了——失败的半成品被释放（本来也没多少），而**成功的**
-             *   产物（一省显示层：lines/areas/polyrefs 三块 hand-malloc，
-             *   实测十几 MB 到几十 MB）反而没人管：它没进 job_result
-             *   （马上退出，主线程不会再 publish），也没挂到任何 src 上
-             *   （src_close 只清挂上去的），于是整块丢掉。
-             *   场景很常见：用户看某省刚"解码中…"，直接关窗 ⇒ mapset_free
-             *   置 quit ⇒ 解码恰好完成 ⇒ 每次退出漏一省的量。
-             *   pbfmap_free 幂等（零值/半成品都安全），无条件调用即可。 */
+        if (ms->dmap_quit) {
             pbfmap_free(&m);
             if (kind == DMAP_JOB_NM) nm_display_parts_clear(&nm);
-            ms->job_prov = -1;          /* 任务槽一并归还，别留个悬空的省下标 */
+            ms->job_prov[slot] = -1;
             sk_mutex_unlock(ms->dmap_mtx);
             break;
         }
-        if (kind == DMAP_JOB_NM) ms->job_nm = nm;
-        else                     ms->job_result = m;
-        ms->job_kind      = kind;
-        ms->job_ok        = ok;
-        ms->job_done      = 1;
-        ms->job_done_prov = p;
-        ms->job_prov      = -1;         /* 释放任务槽，主线程可派发下一省 */
+        if (kind == DMAP_JOB_NM) ms->job_nm[slot] = nm;
+        else                     ms->job_result[slot] = m;
+        ms->job_kind[slot]      = kind;
+        ms->job_ok[slot]        = ok;
+        ms->job_done[slot]      = 1;
+        ms->job_done_prov[slot] = p;
+        ms->job_prov[slot]      = -1;
         sk_mutex_unlock(ms->dmap_mtx);
     }
     ms->dmap_stopped = 1;
@@ -2197,8 +2370,10 @@ int mapset_free(MapSet *ms)
         /* ★ 2026-11-16 修泄漏：worker 可能已经解完并放进 job_result，但主线程
          * 还没轮到 publish（set_view 没再被调用就退出）——这份产物同样没人管。
          * 锁已可安全获取（worker 已 stopped），直接按所有者释放。 */
-        pbfmap_free(&ms->job_result);
-        nm_display_parts_clear(&ms->job_nm);
+        for (int q = 0; q < MS_WORKER_CAP; q++) {
+            pbfmap_free(&ms->job_result[q]);
+            nm_display_parts_clear(&ms->job_nm[q]);
+        }
         sk_mutex_destroy(ms->dmap_mtx);
         ms->dmap_mtx = NULL;
     }

@@ -309,11 +309,11 @@ static int road_name_cls_max(double zoom)
  * 低 zoom 候选边峰值就出在这里 —— 收到 z10 起才放开 class1。 */
 static int road_eff_max(int max_class, double zoom)
 {
+    /* 分级 LOD：视口 >100km(zoom<9) 只显高速/主干；>10km(z9-11) 显主要道路；
+     * >1km(z11-14) 显全部道路；<1km(z>=14) 不额外过滤。 */
     int eff = max_class;
-    if (zoom < 10.0)       { if (eff > 0) eff = 0; }
-    else if (zoom < 11.5)  { if (eff > 1) eff = 1; }
-    else if (zoom < 12.5)  { if (eff > 2) eff = 2; }
-    else if (zoom < 14.0)  { if (eff > 3) eff = 3; }
+    if (zoom < 9.0)       { if (eff > 1) eff = 1; }
+    else if (zoom < 11.0) { if (eff > 3) eff = 3; }
     return eff;
 }
 
@@ -1176,8 +1176,8 @@ static void area_emit(Raster *rs, const AreaCtx *c, uint64_t i,
     const uint8_t *ar = c->areas->data + (size_t)i * SK_AREA_BYTES;
     uint8_t kind = ar[AF_KIND];
     if (kind == AK_NONE || kind > AK_OTHER) return;
-    /* LOD：低 zoom 只画大片水面/绿地，建筑到中高 zoom 才出现 */
-    if (kind == AK_BUILDING && zoom < 13.0) return;
+    /* LOD：建筑只在 z>=14（视口<1km）才显示；z<8 不显示任何面 */
+    if (kind == AK_BUILDING && zoom < 14.0) return;
     if (zoom < 8.0) return;
     if (bb && (bb[0] > c->vla1 || bb[2] < c->vla0 ||
                bb[1] > c->vlo1 || bb[3] < c->vlo0))
@@ -1301,7 +1301,7 @@ static int paint_areas_banded(Raster *rs, const AreaCtx *ctx, int32_t *bball,
         const uint8_t *ar = ctx->areas->data + (size_t)i * SK_AREA_BYTES;
         uint8_t kind = ar[AF_KIND];
         if (kind == AK_NONE || kind > AK_OTHER) continue;
-        if (kind == AK_BUILDING && zoom < 13.0) continue;
+        if (kind == AK_BUILDING && zoom < 14.0) continue;
         if (zoom < 8.0) continue;
         const int32_t *bb = bball + (size_t)i * 4;
         if (bb[0] > ctx->vla1 || bb[2] < ctx->vla0 ||
@@ -1463,12 +1463,8 @@ static void line_emit(Raster *rs, const LineCtx *c, uint64_t i,
     }
     const uint8_t *lr = c->lines->data + (size_t)i * SK_LINE_BYTES;
     uint8_t cls = lr[LF_CLASS];
-    /* LOD：步行道细节多、密度大，中高 zoom 才显示 */
-    if (cls == RC_PATH && zoom < 14.0) return;
-    /* LOD：铁路/水系线在低 zoom 过于密集（北京区域数千条灰色/蓝色交叉线铺满全屏），
-     * z<14 不画，z>=14（1km 及更近）才显示。 */
-    if (cls == RC_RAIL && zoom < 14.0) return;
-    if (cls == RC_WATER && zoom < 14.0) return;
+    /* LOD：铁路/水系/步行道线只在 z>=14（视口<1km）才显示；z<8 不显示任何线 */
+    if ((cls == RC_RAIL || cls == RC_WATER || cls == RC_PATH) && zoom < 14.0) return;
     if (zoom < 8.0) return;
 
     /* ★ 线要素同样不去重（理由同面要素，见 PLAN.md §23）。 */

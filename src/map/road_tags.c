@@ -69,6 +69,24 @@ static const HwEnt kHighway[] = {
     { "no",              RC_OTHER, 0,  0 },
     { "dam",             RC_OTHER, 0,  0 },
     { "busway",          RC_OTHER, 0,  0 },   /* 公交专用，小客车通常禁行 */
+    /* 2026-12-12 补表：guangdong 数据踩到的表外取值 */
+    { "crossing",        RC_OTHER, 0,  0 },   /* 斑马线/人行横道 */
+    { "junction",       RC_OTHER, 0,  0 },   /* 道路交叉口（节点标记） */
+    { "close",           RC_OTHER, 0,  0 },   /* 封闭道路 */
+    { "trailhead",       RC_OTHER, 0,  0 },   /* 徒步起点标记 */
+    { "passing_place",   RC_OTHER, 1, 20 },   /* 错车道（农村道路加宽段，可通行） */
+    /* 2026-12-13 补表：henan/jiangsu/jilin/sichuan/taiwan/yunnan 踩到的表外取值 */
+    { "tertiaryc",       RC_TERTIARY,   1, 50 },   /* OSM 拼写错误（tertiary 多打 c） */
+    { "pedestrain",      RC_PATH,       0,  5 },   /* OSM 拼写错误（pedestrian） */
+    { "环岛",            RC_OTHER,       1, 30 },   /* 中文标注环岛（可通行） */
+    { "serivce",         RC_SERVICE,    1, 20 },   /* OSM 拼写错误（service） */
+    { "residentialre",   RC_RESIDENTIAL, 1, 30 },   /* OSM 拼写错误（residential） */
+    { "y",               RC_OTHER,       0,  0 },   /* 单字母，无法分类 */
+    { "bus_stop;platform", RC_OTHER,    0,  0 },   /* 多值标签组合 */
+    { "speed_camera",    RC_OTHER,       0,  0 },   /* 测速摄像头标记 */
+    { "building_passage",RC_OTHER,       0,  0 },   /* 建筑内通道 */
+    { "7",               RC_OTHER,       0,  0 },   /* 数字型取值 */
+    { "51",              RC_OTHER,       0,  0 },   /* 数字型取值 */
     { NULL, 0, 0, 0 }
 };
 
@@ -81,7 +99,10 @@ int road_tag_value_is_known_nondrivable(const char *v)
         "rest_area", "services", "via_ferrata", "corridor", "scramble",
         "abseiling", "ladder", "no", "emergency_bay", "bus_guideway", "dam",
         "planned", "razed", "demolished", "removed", "street_lamp",
-        "traffic_island", "footway", "cycleway", "pedestrian", "steps", NULL
+        "traffic_island", "footway", "cycleway", "pedestrian", "steps",
+        "crossing", "junction", "close", "trailhead",
+        "pedestrain", "y", "bus_stop;platform", "speed_camera",
+        "building_passage", "7", "51", NULL
     };
     for (int i = 0; k[i]; i++)
         if (strcmp(v, k[i]) == 0) return 1;

@@ -468,9 +468,13 @@ static int rebuild_one(const char *graph_parent, const char *prov_dir,
         }
     }
 
+    /* 一步到位：PBF → 临时目录(graph_extract) → .nm(nm_pack) → 清理临时目录 */
+    char tmp_dir[4224];
+    snprintf(tmp_dir, sizeof(tmp_dir), "%s.tmp.%d", prov_dir, sk_get_pid());
+
     fprintf(stderr, "[自动重建] %s 转换中（%s）…\n", name, pbf);
     double t0 = now_ms();
-    int rc = run_extract(tool, pbf, prov_dir);
+    int rc = run_extract(tool, pbf, tmp_dir);
     double ms = now_ms() - t0;
 
     if (rc != 0) {
@@ -479,21 +483,48 @@ static int rebuild_one(const char *graph_parent, const char *prov_dir,
                 "sources/_bad/ 后重试；\n"
                 "           也可手工执行：%s --out=%s %s\n",
                 name, ms / 1000.0, tool, prov_dir, pbf);
+        sk_rmtree(tmp_dir);
         lock_release(graph_parent, name);
         return -1;
     }
 
-    char why[256] = "";
-    int pv = prov_check(prov_dir, pbf, why, sizeof(why));
-    if (pv != PV_OK) {
-        fprintf(stderr, "[自动重建] %s 转换结束但产物仍不可用：%s\n", name, why);
-        lock_release(graph_parent, name);
-        return -1;
+    /* 打包成 .nm 文件 */
+    char nm_path[4224];
+    snprintf(nm_path, sizeof(nm_path), "%s/%s-latest.nm", graph_parent, name);
+    char nm_outarg[4280];
+    snprintf(nm_outarg, sizeof(nm_outarg), "--out=%s", nm_path);
+
+    /* 查找 nm_pack 工具 */
+    char nm_tool[4096];
+    if (find_exe("skedaddle_nm_pack", nm_tool, sizeof(nm_tool)) == 0) {
+        char nm_inarg[4280];
+        snprintf(nm_inarg, sizeof(nm_inarg), "--in=%s", tmp_dir);
+        char *const nm_av[] = { nm_tool, nm_inarg, nm_outarg, NULL };
+        double t1 = now_ms();
+        int nm_rc = run_argv(nm_tool, nm_av);
+        double nm_ms = now_ms() - t1;
+        if (nm_rc == 0) {
+            fprintf(stderr, "[自动重建] %s 打包完成（%.1f s）→ %s\n",
+                    name, nm_ms / 1000.0, nm_path);
+        } else {
+            fprintf(stderr, "[自动重建] %s 打包 .nm 失败（%.1f s），目录格式仍保留在 %s\n",
+                    name, nm_ms / 1000.0, tmp_dir);
+            /* 保留临时目录，不清理 */
+            lock_release(graph_parent, name);
+            return -1;
+        }
+    } else {
+        fprintf(stderr, "[自动重建] 找不到 skedaddle_nm_pack，跳过打包\n");
     }
 
+    /* 读取统计（清理前） */
     char nodes[64] = "-", edges[64] = "-";
-    mani_get(prov_dir, "nodes", nodes, sizeof(nodes));
-    mani_get(prov_dir, "edges", edges, sizeof(edges));
+    mani_get(tmp_dir, "nodes", nodes, sizeof(nodes));
+    mani_get(tmp_dir, "edges", edges, sizeof(edges));
+
+    /* 清理临时目录（已打包成 .nm） */
+    sk_rmtree(tmp_dir);
+
     fprintf(stderr, "[自动重建] %s 重建完成（%.1f s，节点 %s / 边 %s）\n",
             name, ms / 1000.0, nodes, edges);
 
