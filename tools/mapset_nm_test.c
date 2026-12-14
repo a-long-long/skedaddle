@@ -188,9 +188,11 @@ int main(int argc, char **argv)
     /* 2b：调 mapset_set_view 触发 disp tile 按需解压。
      * 视口必须落在被测省内：视口外的省会被卸载 routing，后续一跳路由断言
      * 会因 rec_count=0 直接失败（以前只测北京，硬编码北京视口没暴露）。 */
-    printf("--- 调 mapset_set_view（以陕西为中心） ---\n");
-    /* 以陕西中心 108.9E 35.2N，中等缩放 2° 跨度 */
-    int32_t vb[4] = { 342000000, 1079000000, 362000000, 1099000000 };
+    /* 被测 .nm 只有 beijing 一省；df5a29d 起 set_view 按视口相交加载，
+     * 视口必须落在该省 bbox 内，P1-2 的"卸载后重载"断言才成立。
+     * 2° 跨度覆盖北京中心，与上面的路由起点同省。 */
+    printf("--- 调 mapset_set_view（以北京为中心） ---\n");
+    int32_t vb[4] = { 395000000, 1160000000, 405000000, 1170000000 };
     mapset_set_view(&ms, vb);
     /* 测试 pin 只保护这次 set_view；后面的 Router 会自己 pin。 */
     mapset_routing_unpin(&ms);

@@ -1,6 +1,7 @@
 #include "render/paint.h"
 #include "render/band.h"
 #include "render/zoom_policy.h"
+#include "render/detail_policy.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -307,14 +308,16 @@ static int road_name_cls_max(double zoom)
  * 否则改一处漏一处会出现同帧两套门槛。
  * z9/z10 视口覆盖整市，class1 全量(264k)是 class0(110k)的 2.4 倍，
  * 低 zoom 候选边峰值就出在这里 —— 收到 z10 起才放开 class1。 */
-static int road_eff_max(int max_class, double zoom)
+static int road_eff_max(int max_class, double zoom, double scale_m)
 {
     /* 分级 LOD：视口 >100km(zoom<9) 只显高速/主干；>10km(z9-11) 显主要道路；
-     * >1km(z11-14) 显全部道路；<1km(z>=14) 不额外过滤。 */
+     * >1km(z11-14) 显全部道路；<1km(z>=14) 不额外过滤。
+     * 2026-12-14：在 zoom 基线之上再按比例尺读数收口 —— 200km 只留 cls<=0，
+     * 100km 只留 cls<=1；50km 及以下保持 zoom 原判据（回归判据不漂）。 */
     int eff = max_class;
     if (zoom < 9.0)       { if (eff > 1) eff = 1; }
     else if (zoom < 11.0) { if (eff > 3) eff = 3; }
-    return eff;
+    return sk_detail_road_eff_cap(scale_m, eff);
 }
 
 /* 并行路阶段的路名锚点缓冲。
@@ -501,7 +504,8 @@ static void paint_roads_tiled(Raster *rs, const MapView *v,
        z12 视口覆盖全省：245096 条边全画换来 123 ms，而三级小路在屏幕上
        密得看不清、又细成 1 像素，纯属视觉噪音 + 白画。地图常识就是
        "越远越只看主干"。门槛集中在 road_eff_max()，串行/分带共用。 */
-    int eff_max = road_eff_max(max_class, zoom);
+    double scale_m = sk_detail_scale_m(v->lat, zoom);
+    int eff_max = road_eff_max(max_class, zoom, scale_m);
 
 
     /* ---- edgelist v2：条目自带坐标/等级/标志 ----
@@ -691,7 +695,8 @@ static int paint_roads_banded(Raster *rs, const MapView *v,
     /* 旋转视图下"屏幕 y 与纬度单调"不成立，按纬度分桶会漏要素。 */
     if (P.rot != 0.0) return -1;
 
-    int eff_max = road_eff_max(max_class, zoom);
+    double scale_m = sk_detail_scale_m(v->lat, zoom);
+    int eff_max = road_eff_max(max_class, zoom, scale_m);
 
     BandView bv;
     band_init(&bv, rs, nband);

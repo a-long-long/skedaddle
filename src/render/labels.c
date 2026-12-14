@@ -2,6 +2,7 @@
 #include "render/band.h"
 #include "render/reference_map.h"
 #include "render/zoom_policy.h"
+#include "render/detail_policy.h"
 #include "search/search.h"
 #include "utils/sqlite_mem.h"
 
@@ -276,21 +277,12 @@ static int label_rank_of(int kind, const char *name)
     return 9;
 }
 
-/* 110px 比例尺横线对应的实际距离（米），与 ui/scale_bar.h 同一套 1/2/5
- * 档位。render 不能反向 include ui，所以这里保留一份纯数学换算；阈值只认
- * 档位值（50m/100m/…/1000km），不硬编码 zoom，避免纬度变化时漂档。 */
+/* 110px 比例尺横线对应的实际距离（米）。数学换算集中放在
+ * render/detail_policy.h（paint.c 与 labels.c 共用同一口径，避免两份实现
+ * 随纬度漂档）；阈值只认档位值（50m/100m/…/1000km），不硬编码 zoom。 */
 static double label_scale_bar_m(const MapView *v)
 {
-    double mpp = (40075016.686 * cos(v->lat * 3.14159265358979 / 180.0)) /
-                 (256.0 * pow(2.0, v->zoom));
-    if (!(mpp > 0.0)) return 0.0;
-    double target = 110.0 * mpp;
-    if (target <= 50.0) return 50.0;
-    if (target >= 1000000.0) return 1000000.0;
-    double step = pow(10.0, floor(log10(target)));
-    double rem = target / step;
-    double mult = (rem < 1.5) ? 1.0 : (rem < 3.5) ? 2.0 : (rem < 7.5) ? 5.0 : 10.0;
-    return mult * step;
+    return sk_detail_scale_m(v->lat, v->zoom);
 }
 
 /* 比例尺越细，允许显示的地名级别越多；≤1km 全部显示（门牌/POI 也放行）。
@@ -862,6 +854,10 @@ void paint_place_labels(Raster *rs, const MapView *v,
     int kind_max = label_kind_max_for_rank(rank_max);
     ZoomPolicy zp;
     zoom_policy_for(v->zoom, &zp);
+    /* 200km / 100km / 50km 逐级收窄候选数；refresh_items 与缓存比较读同一
+     * 个 zp，避免"写入 80 条、比较仍按 1200"导致广域视口不重查。 */
+    double scale_m = label_scale_bar_m(v);
+    zp.label_top_n = sk_detail_top_n(scale_m, zp.label_top_n);
 
     /* 缩放显式判据：跨度比在连续小步缩放时可能被平移抵消，缓存里留着
      * 旧视口的 Top-N，投影到新视口就整体偏到一边。
@@ -890,7 +886,6 @@ void paint_place_labels(Raster *rs, const MapView *v,
     /* 顶级区域名先画：占格优先级最高（洲/国家/省 → 市/县/乡/村…）。
      * 省名只在 >=50km 档出现；国家/洲分别 >=200km / >=1000km。 */
     if (show_labels) {
-        double scale_m = label_scale_bar_m(v);
         for (size_t i = 0; i < sizeof(kFixedRegionLabels) / sizeof(kFixedRegionLabels[0]); i++) {
             const FixedRegionLabel *r = &kFixedRegionLabels[i];
             if (r->rank > rank_max) continue;

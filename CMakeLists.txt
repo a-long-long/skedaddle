@@ -907,6 +907,10 @@ sk_link_tool(skedaddle_font_selftest skedaddle_map skedaddle_route skedaddle_sea
 add_executable(skedaddle_settings_selftest tools/settings_selftest.c)
 sk_link_tool(skedaddle_settings_selftest skedaddle_settings)
 
+# 50/100/200km 细节分级：header-only 策略表的档位/道路/候选数判据 + 负向对照
+add_executable(skedaddle_detail_policy_selftest tools/detail_policy_selftest.c)
+sk_link_tool(skedaddle_detail_policy_selftest)
+
 # 字体诊断探针：中文变方框（tofu）时定位是"没有字形"还是"有字形但画不出"。
 add_executable(skedaddle_font_probe tools/font_probe.c)
 sk_link_tool(skedaddle_font_probe skedaddle_map skedaddle_route skedaddle_search skedaddle_render skedaddle_ui)
