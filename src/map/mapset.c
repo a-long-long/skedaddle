@@ -760,7 +760,12 @@ static int src_open_from_nm(MapSrc *s, const char *nm_path)
  *
  * 已经解开过直接返回；Router 存活期间 routing_refs>0 不卸载，Router 销毁后
  * set_view 可卸载并在此重开。 */
-static int src_load_display_nm(MapSrc *s)
+/* abort 钩子：worker 调用时传入，mapset_free 置 quit 后下一个步骤边界退出。
+ * 不深入 nm_read.c 的 zstd 循环（避免破坏其他调用方），只在步骤间检查——
+ * 单步最多是一个 nodes/edges 的 zstd 解压（大省 ~5-10s），可接受。 */
+typedef int (*nm_abort_fn)(void *ud);
+
+static int src_load_display_nm(MapSrc *s, nm_abort_fn abort, void *abort_ud)
 {
     if (!s->nm) return -1;
     if (s->display_loaded) return 0;   /* 幂等 */
@@ -771,6 +776,7 @@ static int src_load_display_nm(MapSrc *s)
     NMBinHeader saved_nodes = s->nodes.hdr;
     NMBinHeader saved_edges = s->edges.hdr;
 
+    if (abort && abort(abort_ud)) goto fail;
     if (nm_routing_load(s->nm, "nodes.bin", &nf, tmpdir) != 0) goto fail;
     if (nm_wrap_to_nmbin_mmap(&nf, NMBIN_KIND_NODES, SK_NODE_BYTES,
                               tmpdir, &s->nodes) != 0) {
@@ -778,6 +784,7 @@ static int src_load_display_nm(MapSrc *s)
         else free(nf.data);
         goto fail;
     }
+    if (abort && abort(abort_ud)) goto fail;
     if (nm_routing_load(s->nm, "edges.bin", &nf, tmpdir) != 0) goto fail;
     if (nm_wrap_to_nmbin_mmap(&nf, NMBIN_KIND_EDGES, SK_EDGE_BYTES,
                               tmpdir, &s->edges) != 0) {
@@ -789,6 +796,7 @@ static int src_load_display_nm(MapSrc *s)
     /* restrictions/lanes 只在算路/导航面板用，不随显示层解压。 */
 
     /* 路名池（disp 段）：NAVMIN payload 可能 zstd，必须先解包再给 NamePool。 */
+    if (abort && abort(abort_ud)) goto fail;
     {
         uint8_t *names_buf = NULL; uint32_t names_sz = 0;
         if (nm_disp_decompress(s->nm, "names.bin", &names_buf, &names_sz) == 0) {
@@ -811,6 +819,7 @@ static int src_load_display_nm(MapSrc *s)
     }
 
     /* edge tiles（disp 段）：吸附 / coverage / 重复省检测都依赖，随省一起解开。 */
+    if (abort && abort(abort_ud)) goto fail;
     s->has_tiles = 0;
     memset(&s->tiles, 0, sizeof(s->tiles));
     memset(&s->edgelist, 0, sizeof(s->edgelist));
@@ -819,6 +828,10 @@ static int src_load_display_nm(MapSrc *s)
         memset(&tnb, 0, sizeof(tnb));
         memset(&enb, 0, sizeof(enb));
         if (nm_disp_load_nmbin(s->nm, "tiles.bin", &tnb) == 0) {
+            if (abort && abort(abort_ud)) {
+                nmbin_close(&tnb);
+                goto fail;
+            }
             if (nm_disp_load_nmbin(s->nm, "edgelist.bin", &enb) == 0) {
                 s->tiles = tnb;
                 s->edgelist = enb;
@@ -895,7 +908,7 @@ static int src_load_routing_extra_nm(MapSrc *s)
 {
     if (!s->nm) return -1;
     if (s->routing_loaded) return 0;   /* 幂等 */
-    if (src_load_display_nm(s) != 0) return -1;
+    if (src_load_display_nm(s, NULL, NULL) != 0) return -1;
 
     const char *tmpdir = s->nm->tmp_dir[0] ? s->nm->tmp_dir : NULL;
     NmFile nf;
@@ -948,7 +961,7 @@ static int src_load_routing_extra_nm(MapSrc *s)
 static int src_load_routing(MapSrc *s)
 {
     if (!s->nm) return -1;
-    if (src_load_display_nm(s) != 0) return -1;
+    if (src_load_display_nm(s, NULL, NULL) != 0) return -1;
     return src_load_routing_extra_nm(s);
 }
 
@@ -957,7 +970,7 @@ static int src_load_display(MapSrc *s)
 {
     if (!s) return -1;
     if (s->display_loaded) return 0;
-    if (s->nm) return src_load_display_nm(s);
+    if (s->nm) return src_load_display_nm(s, NULL, NULL);
     return src_open_files(s);
 }
 
@@ -2333,7 +2346,7 @@ static void dmap_worker(void *arg)
         if (kind == DMAP_JOB_NM && nm_handle) {
             nm.nm = nm_handle;
             snprintf(nm.name, sizeof(nm.name), "%s", prov_name);
-            ok = (src_load_display_nm(&nm) == 0);
+            ok = (src_load_display_nm(&nm, dmap_abort_check, ms) == 0);
             if (!ok) nm_display_parts_clear(&nm);
         } else if (kind == DMAP_JOB_PBF && nodes_ref && osm_ids_ref) {
             char pbf[4096], sk_[512];
@@ -2383,9 +2396,9 @@ int mapset_free(MapSet *ms)
         ms->dmap_quit = 1;
         /* 等所有 worker 退出（不是第一个）——双 worker 场景下，第一个退出后
          * 第二个可能还在 memfile_finish 里 __atomic_add_fetch，提前释放会 UAF + 泄漏。
-         * NM 解压无 abort 钩子，大省 tiles.bin/edgelist.bin zstd 解压可能 >20s，
-         * 给 120s 兜底。 */
-        for (int i = 0; i < 24000 && ms->dmap_stopped < MS_WORKER_CAP; i++)
+         * NM 解压已有 abort 钩子（步骤间检查），单步最多一个 nodes/edges zstd
+         * 解压（大省 ~5-10s），给 30s 兜底足够。 */
+        for (int i = 0; i < 6000 && ms->dmap_stopped < MS_WORKER_CAP; i++)
             sk_sleep_ms(5);
         if (ms->dmap_stopped < MS_WORKER_CAP) return -1;
     }
