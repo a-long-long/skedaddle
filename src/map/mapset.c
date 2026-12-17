@@ -2350,7 +2350,10 @@ static void dmap_worker(void *arg)
         ms->job_prov[slot]      = -1;
         sk_mutex_unlock(ms->dmap_mtx);
     }
-    ms->dmap_stopped = 1;
+    /* 双 worker：每个 worker 退出时计数 +1，mapset_free 等计数 == MS_WORKER_CAP */
+    sk_mutex_lock(ms->dmap_mtx);
+    ms->dmap_stopped++;
+    sk_mutex_unlock(ms->dmap_mtx);
 }
 
 int mapset_free(MapSet *ms)
@@ -2362,9 +2365,11 @@ int mapset_free(MapSet *ms)
      * 调用方拿到 -1 可稍后重试（再调一次本函数即可，worker 迟早会停）。 */
     if (ms->dmap_worker_started) {
         ms->dmap_quit = 1;
-        for (int i = 0; i < 2000 && !ms->dmap_stopped; i++)
+        /* 等所有 worker 退出（不是第一个）——双 worker 场景下，第一个退出后
+         * 第二个可能还在 memfile_finish 里 __atomic_add_fetch，提前释放会 UAF + 泄漏。 */
+        for (int i = 0; i < 4000 && ms->dmap_stopped < MS_WORKER_CAP; i++)
             sk_sleep_ms(5);
-        if (!ms->dmap_stopped) return -1;
+        if (ms->dmap_stopped < MS_WORKER_CAP) return -1;
     }
     if (ms->dmap_mtx) {
         /* ★ 2026-11-16 修泄漏：worker 可能已经解完并放进 job_result，但主线程

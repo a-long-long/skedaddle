@@ -177,7 +177,7 @@ typedef struct {
 #define MS_WORKER_CAP 2
     SkMutex  *dmap_mtx;         /* 保护下面的任务槽；NULL 则退回同步解码 */
     volatile int dmap_quit;     /* 置 1 让 worker 退出；解码钩子跨线程无锁读 */
-    int       dmap_stopped;     /* worker 已退出（free 时等待） */
+    int       dmap_stopped;     /* 已退出的 worker 数（free 时等 == MS_WORKER_CAP） */
     int       dmap_worker_started;
     /* 双槽位：每个 worker 独立消费一个槽位 */
     int       job_prov[MS_WORKER_CAP];      /* 正在解码的省下标；-1 = 空闲 */
