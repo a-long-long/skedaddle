@@ -21,7 +21,22 @@
 
 **自描述头**（`binfmt.h:18-81`）：`NMBIN_MAGIC = "NAVMBIN\x01"`、`NMBIN_VERSION = 3u`（注意：旧文档曾误写成 `\x2`/4u，以源码为准）。`NMBinHeader`（128 字节）与 `NMBinField`（24 字节）完整定义见第三节。
 
-**图集句柄**（`mapset.h:22-116`）：`MapSrc` 含 `nodes/edges/restrictions/lines/areas/polyrefs/tiles/edgelist/lanes/contours` 各一份 `NMBinFile`，及 `bbox[4]`、`dup_of`、`NamePool np`、`SkMutex *dmap_mtx / job_prov / job_done`（后台解码线程字段）等，完整定义见第三节。注意：`lines/areas/polyrefs` 为旧版"整省三件套"的缓冲，自 2026-11-03 起构建不再产出、也不再从此 nmbin 打开（整省 nmbin 读取路径已彻底断根，products 可整体重建）；该字段现由 disp tile 拼接或 PBF 解码的手 malloc 缓冲填充，运行时显示改由 disp tile 拼接（`mapset.c` 的 tile 加载路径）。新数据目录里整省三件套文件不存在。
+**图集句柄**（`mapset.h:22-222`，2026-12-17 行号）：`MapSrc` 含 `nodes/edges/restrictions/lines/areas/polyrefs/tiles/edgelist/lanes/contours` 各一份 `NMBinFile`，及 `bbox[4]`、`dup_of`、`NamePool np`、`SkMutex *dmap_mtx / job_prov[] / job_done[]`（后台解码线程字段，**2026-12-13 起扩成双 worker 槽位数组**）等，完整定义见第三节。注意：`lines/areas/polyrefs` 为旧版"整省三件套"的缓冲，自 2026-11-03 起构建不再产出、也不再从此 nmbin 打开（整省 nmbin 读取路径已彻底断根，products 可整体重建）；该字段现由 disp tile 拼接或 PBF 解码的手 malloc 缓冲填充，运行时显示改由 disp tile 拼接（`mapset.c` 的 tile 加载路径）。新数据目录里整省三件套文件不存在。
+
+> **⚠️ §5 完整体快照已分叉（2026-12-17）**：§5 贴的 `MapSrc`/`MapSet` 完整体是
+> 2026-11-17 回源版。11-18 之后源码演进（详见文末「补记：2026-12 批次」）：
+> - `MapSrc` 新增 `osm_ids`（v4 拆出）、`contour_bbox`、`tiles_probe`、
+>   `data_bbox[4]`/`data_bbox_valid`、`display_loaded`/`routing_loaded`（细分标志）、
+>   `disp_idx_text`/`disp_idx_len`、`dtiles` LRU 缓存、`nm`（`.nm` 单文件模式）、
+>   `nm_rev_file`；
+> - `MapSet` 后台解码线程字段从单槽（`job_prov` 单 int）扩成双槽数组
+>   `job_prov[MS_WORKER_CAP]`（`MS_WORKER_CAP=2`），配套 `job_active[]`、
+>   `job_nm[]`、`job_kind[]`；`dmap_stopped` 从 bool 改计数器；
+>   新增 `routing_refs`/`interacting`/`keep_loaded`/`routing_mtx`、
+>   `async_display`、`addr_img`/`addr_img_len`、轨迹预取字段
+>   （`traj_latlon[MS_TRAJ_CAP*2]`/`traj_ms[]`/`traj_n`/`traj_head`）、
+>   沿路线预取字段（`route_samp[MS_ROUTE_SAMPLES*2]`/`route_n`）。
+> 读当前源码时一律以 `src/map/mapset.h` 为准，本节快照仅作教学基线。
 
 ## 三、完整实现代码
 
@@ -453,7 +468,7 @@ void name_pool_close(NamePool *np)
 }
 ```
 
-### 5. `MapSrc` 全字段与 `MapSet`（`mapset.h:22-116`）
+### 5. `MapSrc` 全字段与 `MapSet`（`mapset.h:22-222`，2026-11-17 回源版快照；已分叉，见 §二 ⚠️ 注）
 
 ```c
 typedef struct {
@@ -2014,6 +2029,102 @@ void road_tags_parse(const uint32_t *keys, size_t n_keys,
 **共性**：`nmbin_check` 只证明“记录区长度自洽”，不证明内容可信；
 语义校验必须放在按文件类型理解的加载器里。**Rust 对照**见
 [`tutorial/rust/README.md`](../../tutorial/rust/README.md) §七（`Result`/`Option`/`checked_*`）。
+
+### 附：M3 演进补记（2026-12-13 ~ 12-17，.nm 单文件化 + 双 worker + 预取）
+
+> 自 11-17 回源重贴后，`mapset.{c,h}` 又经历了四条主线改动。本节讲**为什么**
+> 这些字段加进来，不重贴完整体（§5 快照已分叉，见 §二 ⚠️ 注）。
+
+**M3.1 · `.nm` 单文件化（11-18 ~ 12-07）**
+
+把多省目录（nodes.bin / edges.bin / restrictions.bin / tiles.bin / edgelist.bin /
+names.bin / lanes.bin / rev.bin / contour 三件套 / disp.idx + 几十 tile 文件 /
+… 共二十几个文件）打包成单文件 `<省名>.nm`。动机：
+
+- **加载路径精简**：`nm_open()` 一次 mmap 整个 .nm，按 TOC 按需 pread 各段，
+  不再 `fopen` 二十几次；启动期「扫描所有省目录」变成「列出所有 .nm 文件」。
+- **内存峰值**：整文件 mmap（117MB hebei）改按需 pread 后，常驻内存从 360MB
+  降到 230MB（实测）；大 rev.bin 走 ZSTD_DStream 64KB chunk 流式解压，
+  解压峰值从 212MB malloc 降到 64KB。
+- **routing 段 zstd 压缩**：212MB → 53MB（75%）；`.nm v3` 再加第 4 段 address
+  （内嵌 sqlite 地名库），`mapset_addr_image()` 懒合并全国镜像、
+  `mapset_addr_open_image()` sqlite3_deserialize 出只读连接。
+
+落点：`MapSrc.nm`（非空即 .nm 模式）、`MapSrc.nm_rev_file`（懒解压 rev.bin）、
+`src/map/nm_read.{c,h}`、`tools/skedaddle_nm_pack.c`。目录模式作 fallback
+保留（`.nm` 缺失时退回原路径）。
+
+**M3.2 · 显示层后台异步化（12-11 ~ 12-13）**
+
+以前视口进新省时，`src_load_display` 在主线程同步解压 .nm disp 段
+（大省 0.6~4.4s）——用户拖动时「地图卡死几秒」。现在首次交互（滚轮/缩放）后
+置 `async_display=1`，新进省的显示层改由 `dmap_worker` 异步消费，主线程
+立刻返回、先画已就绪的省，下一帧经 `mapset_publish_display()` 把后台解完的
+省挂上。首帧/离屏审计仍走同步路径（`async_display=0`），基线不变。
+
+`.nm` disp 段解压接 abort 钩子：`src_load_display_nm()` 签名加
+`(MapSrc*, nm_abort_fn, void*)`，每个解压步骤之间检查退出标志，
+`mapset_free` 置 `dmap_quit` 后单步最多一个 nodes/edges zstd 解压（大省 ~5-10s），
+给 30s 兜底。
+
+**M3.3 · 双 worker 并行解码 + 时序修复（12-13 ~ 12-17）**
+
+单 worker 串行解码时，两省同时进视口必须排队等。12-13 起扩成双 worker：
+
+```c
+#define MS_WORKER_CAP 2
+int job_prov[MS_WORKER_CAP];      /* 双槽位 */
+int job_done[MS_WORKER_CAP];
+int job_done_prov[MS_WORKER_CAP];
+int job_ok[MS_WORKER_CAP];
+int job_kind[MS_WORKER_CAP];      /* 0=空闲 1=PBF 2=.nm 显示层 */
+int job_active[MS_WORKER_CAP];    /* ★ worker 已认领（防双 worker 抢同一槽） */
+PbfMap job_result[MS_WORKER_CAP];
+MapSrc job_nm[MS_WORKER_CAP];
+int dmap_stopped;                 /* ★ 计数器（不再是 bool） */
+```
+
+时序坑（本轮修的）：
+
+| 提交 | 问题 | 修法 |
+|---|---|---|
+| `7b72c30` | `dmap_stopped` 原是 bool：第一个 worker 退出置 1，`mapset_free` 立刻通过等待循环释放，但第二个 worker 还在 `memfile_finish` 里 `__atomic_add_fetch` ⇒ UAF + 泄漏 | 改计数器，等 `dmap_stopped == MS_WORKER_CAP` 才继续 |
+| `0446470` | 双 worker 抢到同一槽：槽位判空与置 `job_active` 之间没有原子化，两个 worker 各解码一遍同省 | 锁内置 `job_active[slot]=1` 再出锁 |
+| `25f9131` | worker 锁外引用 `s->nm` / `s->name` / `s->nodes`，主线程 `src_close` 释放后悬垂 | 锁内拷贝身份字段到局部变量再出锁 |
+| `acb44bc` | `unload_pending` 在 PBF 异步省解码路径漏设：视口离省但解码在途时，`src_unload` 真卸了 ⇒ worker 写到已释放缓冲 | PBF 路径同样置 `unload_pending` |
+| `452d9f2` | NM 解压无超时兜底：worker 卡死时 `mapset_free` 等满 30s 才放弃；拖动状态未复位 | NM 解压超时 30s 兜底；`main_window.cpp` 拖动状态复位 |
+| `0446470` | nav OOM 路径锁死：算路请求内存不足时未释放锁，worker 永远等不到 | OOM 路径显式释放锁 |
+| `fcff294` | `dmap_selftest` 泄漏检查原是 NOTE（打印 warning 但照样过） | 改硬断言：`pbfmap_live_bytes()` 不归零直接 `DMAP-FAIL` |
+
+**M3.4 · 轨迹 / 路线感知预取（12-13）**
+
+`MapSet` 新增两块环形缓冲：
+
+```c
+#define MS_TRAJ_CAP 16
+int32_t  traj_latlon[MS_TRAJ_CAP * 2];  /* 每帧视口中心 [lat,lon] e7 */
+uint64_t traj_ms[MS_TRAJ_CAP];            /* 每帧时间戳 */
+int      traj_n, traj_head;               /* 环形写指针 */
+
+#define MS_ROUTE_SAMPLES 32
+int32_t  route_samp[MS_ROUTE_SAMPLES * 2];  /* 沿路线采样点 */
+int      route_n;
+```
+
+`set_view_prefetch` 每帧把视口中心写入环形缓冲，取最近 4 帧拟合速度向量
+（度/ms），换算成「屏/ms」补偿进 ahead（每 0.001 屏/ms 加 0.5 屏前方，
+钳 0.5~3.0）；无方向时自动从速度向量反推 heading 调本函数自身递归。
+`mapset_set_route_samples()` 由算路完成后调用，沿路线每 N km 一个采样点，
+`set_view_prefetch` 把这些点 ±0.2° bbox 合并进展开视口——让前方路网
+提前进解码队列，导航期「前方 10km 内的省」不再等看到了才解码。
+
+**M3.5 · 自适应 tile 范围（12-13）**
+
+`MapSrc` 新增 `data_bbox[4]` + `data_bbox_valid`。以前省相交判定用省地理
+bbox（来自 manifest），但省界常包含大片山区/海域空 tile——视口稍靠省界
+就误判「盖到了」，空跑一遍解码。现在 `src_open_files` 从 `tiles.bin` 扫描
+实际有边数据的外接矩形，`set_view` 优先用 `data_bbox`（`data_bbox_valid=1` 时），
+空 tile 区域不再触发解码。
 
 ## 四、与其他功能之间的联系
 

@@ -18,21 +18,26 @@
 | 关键函数 / 结构体 | 文件:行号区间 | 职责 |
 |---|---|---|
 | `paint_frame` | `window.c:1469-1739` | 一帧的 9 步编排（底图→要素→标注→覆盖层→夜间→chrome） |
-| `app_render_to_buf` | `window.c:1741-1758` | 绑定像素缓冲后调 `paint_frame`，Qt 与离屏共用唯一入口 |
+| `app_render_to_buf` | `window.c:2052-2067`（行号 2026-12-17 回源） | 绑定像素缓冲后调 `paint_frame`，Qt 与离屏共用唯一入口 |
 | `PaintStats` | `paint.h:57-73` | 分阶段计时/计数（含 `areas_dotted` 等确定性量） |
 | `paint_route` / `RSeg` | `navdraw.c:49-123` / `navdraw.c:15` | 路线折线：白描边 + 蓝芯/(已走灰) 两遍 |
 | `paint_nav_car` / `fill_triangle` | `navdraw.c:151-181` / `navdraw.c:127-149` | 车头三角箭头（蓝芯白边），按航向旋转 |
 | `app_offscreen_audit` | `audit.c:79-217`（声明 `audit.h:43-44`） | 像素计数 + 断言共享模块（被 `offscreen_shot` 复用） |
 | `paint_chrome` / `draw_nomap` | `chrome.c:612-630` / `chrome.c:396-415` | nav-desktop 风格界面层（11 类元素）+ 无图卡片 |
 | `paint_place_labels` / `paint_road_labels` | `labels.c:667-825` / `labels.c:831-887` | 地名/POI/路名标注：SQL 缓存、行政区名分级、命令列表与避让格（§3.6） |
-| `bbox_moved_far` / `admin_font` / `label_task` / `label_flush` | `labels.c:217-231` / `labels.c:21-28` / `labels.c:614-643` / `labels.c:647-665` | 缓存重查判据 / 大字字体 / 白描边命令执行 / 字形预热与分带 flush |
+| `bbox_moved_far` / `admin_font` / `label_task` / `label_flush` | `labels.c:322-338` / `labels.c:22-58` / `labels.c:726-776` / `labels.c:759-776`（行号 2026-12-17 回源） | 缓存重查判据 / 大字字体 / 白描边命令执行 / 字形预热与分带 flush |
 | `glyph_sharpen` | `font.c:236-254` | 8-bit 字形 alpha 的 S 曲线锐化（§3.6） |
 
 > 说明：`paint_frame` 实际位于 `src/ui/window.c`（非 `render/paint.c`）；`render/paint.c` 提供的是被 `paint_frame` 调用的要素绘制函数（`paint_areas/roads/lines/contours` 等）。本课聚焦编排主流程与覆盖层、审计、chrome。
 
 ## 三、完整实现代码
 
-### 1. `paint_frame` 的 9 步流程（`window.c:1469-1739`）
+### 1. `paint_frame` 的 9 步流程（`window.c:1469-1739`，2026-11-12 回源版快照）
+
+> **⚠️ 快照已分叉（2026-12-17）**：`paint_frame` 当前在 `window.c:1690`，
+> 函数体已从 271 行扩到 ~380 行（新增低缩世界底图选档、tile 解码缓存挂载、
+> 交互期降质开关、`.nm` 异步显示层占位等）。以下完整体是 2026-11-12 回源版，
+> 讲「9 步编排」的教学逻辑不变，**读当前实现以 `src/ui/window.c:1690` 为准**。
 
 ```c
 static void paint_frame(Raster *rs, App *a, PaintStats *st)
@@ -308,7 +313,7 @@ static void paint_frame(Raster *rs, App *a, PaintStats *st)
 }
 ```
 
-### 2. `app_render_to_buf` —— 唯一共享渲染入口（`window.c:1741-1758`）
+### 2. `app_render_to_buf` —— 唯一共享渲染入口（`window.c:2052-2067`，行号 2026-12-17 回源）
 
 ```c
 int app_render_to_buf(App *a, void *px, int w, int h, size_t stride,
@@ -641,7 +646,7 @@ ORDER BY weight DESC LIMIT ?6;
 
 - **现象**：新进程 `--shot-offscreen --zoom=15` 首帧字都在；但**同一个进程里**从 z10 一路放大到 z15，字越来越少直至没有。
 - **定位**：旧 `bbox_moved_far()` 只把四角位移按"上次缓存 bbox 跨度"归一化。**纯缩放时位移恰与跨度成正比**，比值恒 <0.2（0.5 档约 0.08~0.14）⇒ 判据永远说"没动"；而 z≥14 的 `kind_max` 恒 12、档位也不变 ⇒ 缓存长时间不刷新。旧视口的 Top-400 大地名投影到高 zoom 小视口被裁光。
-- **修法**：先比 **bbox 跨度比**（0.5 档缩放跨度变 0.707 / 1.414 倍，必然触发），再加 zoom 差 ≥0.25 的显式判据；路名门槛 `15.0 → 14.0`（后为补 1~10 公里档再降到 12）。以下为 `labels.c:217-231` 完整体（2026-11-12 回源核对，与当前源码逐字一致）：
+- **修法**：先比 **bbox 跨度比**（0.5 档缩放跨度变 0.707 / 1.414 倍，必然触发），再加 zoom 差 ≥0.25 的显式判据；路名门槛 `15.0 → 14.0`（后为补 1~10 公里档再降到 12）。以下为 `labels.c:322-336` 完整体（2026-12-17 回源核对，与当前源码逐字一致）：
 
 ```c
 static int bbox_moved_far(const double *a, const double *b)
@@ -674,7 +679,12 @@ static int bbox_moved_far(const double *a, const double *b)
 
 - POI 半径 `6 → 4`（2026-11-10 起按 zoom 分档：z<15→4 / z15~16→5 / z≥17→6），`SKEDADDLE_POI_R=6` 可复现旧恒定值（`poi_radius_for_zoom()`，`labels.c:510-526`）。
 - `stb_truetype` **不做 hinting**，14px CJK 笔画大量落在 coverage 80~180 的半透明像素上 ⇒ `font.c:236-254` 的 `glyph_sharpen()` 对缓存位图做 S 曲线 `v=(a-128)*k+128`（k 默认 1.6），每码点只算一次、零逐帧开销。
-- 白描边是"同一字形偏移 8 次铺白再叠主色"，邻近偏移的白会盖到笔画核心、把主色**洗淡成灰字**。修法是把主色再绘一次压实：有效覆盖率 `1-(1-a)²`（a=0.6 → 0.84）。**2026-11-10 标注并行化后，绘制不再走串行的 `font_draw_halo()` helper（该函数 2026-11-12 已删除）**，而是先由 `lcmd_push()` 把每条文字压成 `LabelCmd`（`labels.c:563-603`），再由 `label_flush()` 预热字形、`band_run()` 分带执行 `label_task()`。以下为 `labels.c:605-665` 完整体（当前真实实现）：
+- 白描边是"同一字形偏移 8 次铺白再叠主色"，邻近偏移的白会盖到笔画核心、把主色**洗淡成灰字**。修法是把主色再绘一次压实：有效覆盖率 `1-(1-a)²`（a=0.6 → 0.84）。**2026-11-10 标注并行化后，绘制不再走串行的 `font_draw_halo()` helper（该函数 2026-11-12 已删除）**，而是先由 `lcmd_push()` 把每条文字压成 `LabelCmd`（`labels.c:563-603`），再由 `label_flush()` 预热字形、`band_run()` 分带执行 `label_task()`。以下为 `labels.c:605-665` 完整体（2026-11-12 回源版快照）：
+
+> **⚠️ 快照已分叉（2026-12-17）**：`label_task` 当前在 `labels.c:726`，函数体已扩
+> （新增线要素名称候选、门牌 kind 14 z17+ 放开、标注分层 zoom 判据等）。
+> 以下完整体讲「命令列表 + 分带并行」的教学逻辑不变，**读当前实现以
+> `src/render/labels.c:726` 为准**。
 
 ```c
 static const int dx8[8] = { -1, 0, 1, -1, 1, -1, 0, 1 };
@@ -882,3 +892,25 @@ static void label_flush(Raster *rs)
   `search_ext_poi` / `search_ext_negative` 五条用例 —— **旧的「87/0」不再代表当前用例集**。
 - 第 11 课内嵌的 `regress.sh` 全文由 `scripts/regen_tutorial_blocks.py` 生成，已同步到 863 行；
   本课的逐字块是手工维护，改动 `window.c` / `labels.c` 后须按本节回源重贴。
+
+### 6. 2026-11-18 ~ 12-17：低缩世界底图 + 细节分级 + 线名标注
+
+> 11-18 之后渲染管线继续长大。以下是**与第 7 课讲义直接相关**的改动，
+> 不重复第 3 课 / 第 5 课 / 第 9 课各自的补记。
+
+- **低缩世界底图（`e0136c1`）**：视口跨度 >200km 时关闭铁路 / 水系 / 支路等
+  细节要素，改画省界轮廓 + 灰色底图（参照底图回退）；消除「低 zoom 灰色蓝色
+  交叉线铺满全屏」的老问题（`ea93b68`，z<14 不画铁路/水系线）。`paint.c`
+  的 `paint_frame` 按 km 跨度选档：>200km 世界底图 / 50~200km 中等主干路 /
+  <50km 城区细节（支路 + 路名 + POI）。
+- **细节分级（`0a367f3`）**：50/100/200km 三档细节策略，回归基线重定——
+  旧基线基于「z14 城区细节」一档到底，三档后每档都有独立的离屏审计像素断言。
+- **线要素名称标注（`7e63329`，11-27）**：水系 / 铁路 / 步行道线要素接入
+  `labels.c` 路名标注管线，与道路名共用 bbox 跨度比 + zoom 差判据（§6.4）；
+  门牌（kind 14）从「只进搜索永不画」放开为 z17+ 可显示（`8003866`）。
+- **标注分层（`e0136c1`）**：标注按 zoom 分层，低 zoom 只画 POI 图标不画路名，
+  避免低缩时文字铺满屏幕。
+- **tile 解码缓存（`bb6fb06`）**：`.nm` disp tile 的 zstd 解压结果按 (c,r) LRU
+  缓存（`MapDispTile`，见第 3 课 §5 的 `dtiles` 字段），平移一格不再重解几十 MB。
+- **交互期降质渲染（`bb6fb06`）**：用户拖动时临时降质（关面要素 LOD 细点、
+  路名等级降一档），松手后恢复全质量——拖动帧率优先于静态帧质量。

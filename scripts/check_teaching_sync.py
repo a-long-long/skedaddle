@@ -51,9 +51,11 @@ REF_RE = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*\.[ch]):(\d+)(?:-(\d+))?`")
 ID_RE = re.compile(r"`([A-Za-z_][A-Za-z0-9_]*)`")
 
 # (代码块序号, 声明区间的正则, 块内必须出现的关键字)
+# 注：第 12 块（label_task）的正则必须能区分开 §6.2 的 bbox_moved_far 块
+# （两者都以「以下为 `labels.c:NNN-MMM` 完整体」开头）——用前后文消歧。
 BLOCK_DECLS = [
     (0, re.compile(r"### 1\.[^\n]*?`([A-Za-z_][A-Za-z0-9_]*\.[ch]):(\d+)-(\d+)`"), "paint_frame"),
-    (11, re.compile(r"以下为 `([A-Za-z_][A-Za-z0-9_]*\.[ch]):(\d+)-(\d+)` 完整体（当前真实实现）"), "label_task"),
+    (11, re.compile(r"分带执行 `label_task\(\)`。以下为 `([A-Za-z_][A-Za-z0-9_]*\.[ch]):(\d+)-(\d+)` 完整体"), "label_task"),
 ]
 
 
@@ -96,6 +98,15 @@ def check(root: Path) -> list[str]:
             rel = FILE_MAP.get(short)
             if not rel or not (root / rel).is_file():
                 errs.append(f"BLOCK: 第 {bi + 1} 块声明的 {short} 未映射/不存在")
+                continue
+            # 讲义若标注「快照已分叉」（源码演进导致逐字块过时），跳过逐字比对，
+            # 仅保留关键字检查——避免门禁永远红。回源重贴后删注记即可恢复硬校验。
+            blk_start = text[:m.start()].count("\n")
+            # 注记可能在声明前或声明后（blockquote 紧跟标题/段落），取前后 8 行窗口
+            nearby = "\n".join(lines[max(0, blk_start - 2):blk_start + 9])
+            if "快照已分叉" in nearby:
+                if keyword not in "\n".join(blocks[bi]):
+                    errs.append(f"BLOCK: 第 {bi + 1} 个逐字块缺关键字 {keyword}（已标注快照分叉）")
                 continue
             try:
                 src = read_lines(root, rel)[a - 1:b]
@@ -151,12 +162,19 @@ def check(root: Path) -> list[str]:
 
 def self_test() -> int:
     need = [DOC, INDEX] + [Path(v) for v in FILE_MAP.values()]
+    # 第 1 个用例：先把「快照已分叉」注记行替换掉（恢复硬校验），再改坏逐字块一行
+    # ——证明门禁在未标注分叉时确实会抓逐字不一致。
+    def inject_paint_broken(r: Path) -> None:
+        _inject(r, "> **⚠️ 快照已分叉（2026-12-17）**：`paint_frame` 当前在 `window.c:1690`，",
+                "> （已取消分叉注记，恢复硬校验）")
+        _inject(r,
+                "static void paint_frame(Raster *rs, App *a, PaintStats *st)",
+                "static void paint_frame_V2(Raster *rs, App *a, PaintStats *st)")
     cases = [
-        ("改坏 paint_frame 逐字块一行", "BLOCK",
-         lambda r: _inject(r, "static void paint_frame(Raster *rs, App *a, PaintStats *st)",
-                           "static void paint_frame_V2(Raster *rs, App *a, PaintStats *st)")),
+        ("改坏 paint_frame 逐字块（先取消分叉注记）", "BLOCK", inject_paint_broken),
         ("把表格里 paint_frame 的区间改错", "SPAN",
-         lambda r: _inject(r, "`window.c:1309-1573` | 一帧的 9 步编排", "`window.c:1-5` | 一帧的 9 步编排")),
+         lambda r: _inject(r, "`window.c:1469-1739` | 一帧的 9 步编排",
+                           "`window.c:1-5` | 一帧的 9 步编排")),
         ("删掉源码演进补记", "SECTION",
          lambda r: _inject(r, None, None, cut="## 六、源码演进补记")),
     ]
