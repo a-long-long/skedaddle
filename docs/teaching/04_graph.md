@@ -868,7 +868,15 @@ static int write_nodes(Graph *g, const char *path, const char *src)
 - **跨省缝合 · 第 9 课 `sew.c`**：`coord_key_e7`（`coordkey.h`）把 L4 建出的节点 e7 坐标打包成主键，配合 L5 的 `sk_tile_of` 把不同省的同一坐标合成一个图节点，实现跨省接边。
 - **空间索引 · 第 7 课渲染管线**：`write_spatial_index` 产出的 `edgelist.bin`/`tiles.bin` 让 L7 渲染按需加载视口内 tile，而非整省全量扫描。
 
-## 五、演示、练习与验收
+## 五、源码演进补记（2026-11-18 ~ 12-17）
+
+> 本课主线定稿于 2026-11-07。以下改动影响建图/落盘层，读当前源码时以 `src/map/graph_build.c` 与 `tools/nm_pack.c` 为准。
+
+- **.nm routing 段按需解压（11-18 ~ 12-07）**：`nodes.bin`/`edges.bin`/`rev.bin`/`restrictions.bin` 从多省目录落盘改走 `.nm` 单文件第 1~3 段。运行期不再整文件 mmap（117MB hebei），改按需 pread + ZSTD_DStream 64KB chunk 流式解压。大 rev.bin 解压峰值从 212MB malloc 降到 64KB；常驻内存 360MB→230MB。`tools/nm_pack.c` 把 `graph_build` 产出的 8 个 bin 文件打包成一个 `.nm`（含 address 第 4 段内嵌 sqlite）。落点：第 3 课 M3.1、第 9 课。
+- **data_bbox 自适应 tile 范围（12-13）**：`MapSrc` 新增 `data_bbox[4]` + `data_bbox_valid`。`src_open_files` 从 `tiles.bin` 扫描实际有边数据的外接矩形，`set_view` 优先用它代替省地理 bbox 做相交判定——避免省界山区/海域空 tile 被误判「盖到了」。落点：第 5 课（视口预取）。
+- **disp tile 解码 LRU 缓存（11-27）**：`write_disp_tiles` 产出的 `.nm` disp 段，运行期按 (c,r) LRU 缓存解压结果（`MapDispTile`，上限 32MB/省，`SKEDADDLE_DTILE_CACHE_MB` 可覆盖）。平移一格不再重解几十 MB。落点：第 6 课（性能旋钮）。
+
+## 六、演示、练习与验收
 
 - **演示**：`./build_rel/skedaddle_graph_extract --help`、`skedaddle_graph_check`、`skedaddle_tag_stats sources/beijing.osm.pbf`，观察 `GraphBuildStats` 计数（尤其 `rt_unknown_drivable` 必须为 0）。
 - **练习**：选一个 `highway=tertiary`，在 `graph_build.c:152` 的 `pass1` 里追它如何经 `road_tags_parse` 变成 `WayRec`，再进入 `build_edges` 生成 CSR 边；再找一个 `oneway=-1` 的 way，解释 `build_edges`（`graph_build.c:475-482`）为何 `oneway==2` 分支不打 `EF_REVERSE`。

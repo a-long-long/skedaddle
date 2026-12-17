@@ -377,7 +377,15 @@ const char *pbf_str(PbfBlock *b, uint32_t sid)
 - **与 L15（平台抽象）关系**：`pbf_stream` 只依赖标准 `zlib` 与 `protobuf-c`，与 L15 的平台层无直接耦合；解出的路名经 `StrPool`/NamePool（L15/L3）去重后落 `names.bin`。
 - **与 L1（坐标系）关系**：`pbf_to_e7` 是把 OSM 纳米度坐标归一到第 1 课定义的 1e-7 度整数坐标的关键换算，下游所有几何运算都以 e7 为单位。
 
-## 五、演示、练习与验收
+## 五、源码演进补记（2026-11-18 ~ 12-17）
+
+> 本课主线定稿于 2026-11-07。以下改动影响 PBF 解析/落盘层，读当前源码时以 `src/pbf/` 与 `tools/places_build.c` 为准。
+
+- **.nm address 段内嵌 sqlite（12-07）**：`tools/places_build.c` 产出的 `place.db`（sqlite 子库）从 sidecar 改为 `.nm v3` 第 4 段 address（内嵌字节流，sqlite3_serialize）。`pbf_*` 流式解析本身未变，但落盘环节多了一道「把整个 sqlite 文件字节并进 .nm」。落点：第 3 课 M3.1、第 8 课（搜索）。
+- **门牌级搜索 kind 14（11-11）**：`tools/places_build.c` 新增 `kind 14`（`addr:street` + `addr:housenumber`）。`search_normalize_addr()` 在查询串含数字时才召回门牌，避免挤占候选。落点：第 8 课。
+- **外部 POI 运行期索引（11-11）**：`search_add_external()` 在运行期建内存索引，不写只读抽取产物。新省 PBF 与外部 CSV 都能直接检索。落点：第 8 课。
+
+## 六、演示、练习与验收
 
 - **演示**：`./build_rel/skedaddle_pbf_info sources/beijing.osm.pbf`（看 block 结构、way 数、node 数）。
 - **练习**：用 `skedaddle_pbf_info` 对比 `bbbike.pbf`（截断文件）与正常文件，确认截断文件**报错退出而非崩溃**（走 `PBF_ERR` 分支）。
