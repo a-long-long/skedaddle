@@ -286,7 +286,17 @@ void sk_tile_of(double lat, double lon, int *tx, int *ty)
 - **下游 · 第 9 课跨省缝合**：L4 用同样 Z14 切 tile，`sk_tile_of` 在 `coverage.c`/`mapset_detail_prov` 定 tile；`route/sew.c` 经 `mapset_query_tile` 取跨省边，`sew_cb` 用 `coord_key_e7(node lat/lon)`（见 L4 `coordkey.h`）把不同省的同一坐标合成一个图节点，实现 `sew` 缝合。
 - **自检 · 第 11 课架构门禁**：`skedaddle_tile_selftest` 对全图 5228 万真实节点逐点比 `sk_tile_of` vs 精确版，并以 `--expect-diff` 证明 `sk_tile_of_raw` 必须有差异（否则回退是死代码）。
 
-## 五、演示、练习与验收
+## 五、源码演进补记（2026-11-18 ~ 12-17）
+
+> 本课主线定稿于 2026-11-07。以下改动影响视口/预取层，读当前源码时以 `src/map/mapset.c` 为准。
+
+- **方向预取（11-25 前后，`c1ffa20`）**：`MapPrefetch` 三参数（ahead/behind/side）替代旧「四周各扩 50%」对称边距。`window.c` / `main_window.cpp` 把拖动方向 / 车速喂给 `mapset_set_view_prefetch`，前方多读、后方少读、侧向保底。`mapset_prefetch_bbox()` 是纯函数，可独立自检。
+- **轨迹感知预取（12-13）**：`MapSet` 新增 `traj_latlon[MS_TRAJ_CAP*2]`（`MS_TRAJ_CAP=16`）+ `traj_ms[]` 环形缓冲。`set_view_prefetch` 每帧记录视口中心 + 时间戳，取最近 4 帧拟合速度向量（度/ms），换算成「屏/ms」补偿进 ahead（每 0.001 屏/ms 加 0.5 屏前方，钳 0.5~3.0）。无方向时自动从速度向量反推 heading。落点：第 3 课 M3.4。
+- **沿路线预取（12-13）**：`mapset_set_route_samples()` 把路线采样点（每 N km 一个，`MS_ROUTE_SAMPLES=32`）喂给 `MapSet`，`set_view_prefetch` 把这些点 ±0.2° bbox 合并进展开视口。落点：第 9 课（算路后调用）、第 10 课（导航期预取）。
+- **自适应 tile 范围 data_bbox（12-13）**：`MapSrc` 新增 `data_bbox[4]` + `data_bbox_valid`。`src_open_files` 从 `tiles.bin` 扫描实际有边数据的外接矩形，`set_view` 优先用它代替省地理 bbox 做相交判定——避免省界山区/海域空 tile 被误判「盖到了」。落点：第 3 课 M3.5。
+- **车头朝上（11-11）**：`mv_visible_bbox()` 旋转时反投影四角取 min/max，`mv_pan_pixels()` / `mv_zoom_at()` 共用 `screen_to_world_vec()`，`mv_fit_bbox()` 四角按 `R(-rot)`，`paint_nav_car()` 屏幕角改为 `heading - rot`。新增 `tools/mapview_selftest.c`（`MAPVIEW-OK`）与 `--rot=<度>` 离屏入口。
+
+## 六、演示、练习与验收
 
 - **演示**：`./build_rel/skedaddle_tile_selftest`（查表版 vs 精确版 逐点等价）；`./build_rel/skedaddle_tile_xcheck`（跨省接边验证）。
 - **练习**：给定两个经纬度，手算 Z14 瓦片坐标，再用 `sk_tile_of` 验证（`TILE_EDGE_EPS` 边界带内会触发精确回退）；观察 `skedaddle_tile_selftest` 对 5228 万节点的逐点比对输出。

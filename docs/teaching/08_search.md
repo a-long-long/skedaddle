@@ -451,7 +451,16 @@ int search_query(SearchDb *d, const char *q,
 - **下游 · L16 Qt 前端**：被 Qt 搜索面板直接调用。
 - **注意**：`search_open` 的 sqlite 连接独立于 `LabelCache` 的连接（`window.h` 注释），避免游标互踩。
 
-## 五、演示、练习与验收
+## 五、源码演进补记（2026-11-18 ~ 12-17）
+
+> 本课主线定稿于 2026-11-07。以下改动影响搜索层，读当前源码时以 `src/search/` 为准。
+
+- **内嵌 sqlite 地名库（12-07）**：`.nm v3` 加第 4 段 address（内嵌 sqlite 子库，同 schema 的 place/gram/alarm 表）。`mapset_addr_image()` 懒合并全国镜像（sqlite3_serialize 的文件字节），`mapset_addr_open_image()` 各调用方 deserialize 出独立连接。sidecar `products/places_auto.db` 作 fallback（.nm 缺失时）。落点：第 3 课 M3.1。
+- **门牌 z17+ 放开（11-27，`8003866`）**：`kind 14`（`addr:street` + `addr:housenumber`）从「只进搜索永不画」放开为 z17+ 可显示。搜索行为不变（仍只在查询串含数字时召回），但渲染层现在会画出门牌标注。
+- **外部 POI / 新地图可检索（11-11）**：`search_add_external()` 在运行期建内存索引，不写只读抽取产物。新省 PBF 与外部 CSV 都能直接检索。regress 新增 `search_ext_poi` / `search_ext_negative`。
+- **门牌级搜索（11-11）**：`tools/places_build.c` 的 `kind 14`、`search_normalize_addr()`。查询串含数字时才召回门牌，避免挤占候选。
+
+## 六、演示、练习与验收
 
 - **演示**：`./build_rel/skedaddle_search_cli --db=products/places_auto.db --q=中关村`；`./build_rel/skedaddle_places_build --help`（看地名库怎么生成）。
 - **练习**：把"中关村"换成单字查询（如"中"），观察它如何先走 `gram` 前缀再退化到全表 `LIKE`（开 `SKEDADDLE_RESTR_DEBUG` 无意义，但可在 `search_query` 里加打印看 `ids_by_prefix` 与 `ids_by_scan` 的触发顺序）。

@@ -1531,7 +1531,16 @@ void maneuver_text(const Maneuver *m, char *buf, size_t n)
 - **下游 · L10 导航语音**：`RouteResult` 直接喂 `maneuver_build`（本课 §9）与 `navsim_start`；`RouteOpts` 指名初始化约定被 L10/L16 所有调用点遵守。
 - **下游 · L11 架构门禁**：`lm_admissible`（regress.sh）直接验收地标下界；`skedaddle_restr_ab` / `skedaddle_heap_selftest` 是负向对照工具。
 
-## 五、演示、练习与验收
+## 五、源码演进补记（2026-11-18 ~ 12-17）
+
+> 本课主线定稿于 2026-11-07。以下改动影响路由层，读当前源码时以 `src/route/` 为准。
+
+- **.nm routing 段按需解压（11-18 ~ 12-07）**：`nodes.bin`/`edges.bin`/`rev.bin`/`restrictions.bin` 整省 mmap 改走 `.nm` 单文件按需 pread + ZSTD_DStream 64KB chunk 流式解压（`nm_read.c`）。大 rev.bin 解压峰值从 212MB malloc 降到 64KB；整文件 mmap（117MB hebei）改按需 pread 后常驻内存 360MB→230MB。`MapSrc.nm` 非空即 .nm 模式（目录模式作 fallback）。落点：第 3 课 M3.1。
+- **沿路线预取（12-13）**：算路完成后调 `mapset_set_route_samples()`（`MS_ROUTE_SAMPLES=32`）把路线采样点喂给 `MapSet`，`set_view_prefetch` 把这些点 ±0.2° bbox 合并进展开视口——前方 10km 内的省不再等看到了才解码。落点：第 5 课（视口预取）、第 10 课（导航期预取）。
+- **nav OOM 路径锁死（12-17，`0446470`）**：算路请求内存不足时未释放锁，worker 永远等不到。修法：OOM 路径显式释放锁。落点：本课 `window.c` 的 `nav_worker` 路径。
+- **算路请求快照化（11-16）**：`NavReq` 快照化，避免 worker 读主线程正在改的请求结构体。Router 存活期间 `routing_refs>0` 钉住所有省，`set_view` 不卸载。落点：本课 Router 生命周期。
+
+## 六、演示、练习与验收
 
 - **演示**：`./build_rel/skedaddle_route_cli --graph=products/graph/beijing --from=39.90,116.40 --to=39.99,116.30 --geojson=route.json`；`./build_rel/skedaddle_route_cli --from=... --to=... --maneuvers` 看 `maneuver_build` 输出；`./build_rel/skedaddle_heap_selftest --expect-fail`（负向对照）；`./build_rel/skedaddle_revbuild_cli --verify`；`./build_rel/skedaddle_restr_ab`；`./build_rel/skedaddle_lmdist_cli`（一对多 Dijkstra 下界）。
 - **练习**：把 `ROUTE_HEUR_W_DEFAULT`（route.h:137）改成 1.0（纯 Dijkstra）和 2.0，对比 `skedaddle_route_cli` 的 `expanded`/`elapsed_ms`；用 `SKEDADDLE_LM=0` 关表后 `--exact` 应保证最优。
