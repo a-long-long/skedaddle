@@ -231,7 +231,8 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *ev)
         if (ev->type() == QEvent::MouseButtonPress ||
             ev->type() == QEvent::MouseMove     ||
             ev->type() == QEvent::MouseButtonRelease ||
-            ev->type() == QEvent::MouseButtonDblClick) {
+            ev->type() == QEvent::MouseButtonDblClick ||
+            ev->type() == QEvent::Leave) {
             QMouseEvent *me = static_cast<QMouseEvent *>(ev);
             switch (ev->type()) {
             case QEvent::MouseButtonPress:
@@ -245,6 +246,9 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *ev)
                     if (!m_winMaxed) move(mouse_global_pos(me) - m_winDragOff);
                     return true;
                 }
+                /* 用户已释放鼠标（release 被其他控件消费）但 dragging 未复位 */
+                if (m_winDragging && !(me->buttons() & Qt::LeftButton))
+                    m_winDragging = false;
                 break;
             case QEvent::MouseButtonRelease:
                 if (me->button() == Qt::LeftButton) m_winDragging = false;
@@ -255,6 +259,9 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *ev)
                     m_winDragging = false;
                     return true;
                 }
+                break;
+            case QEvent::Leave:
+                m_winDragging = false;
                 break;
             default: break;
             }

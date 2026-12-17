@@ -2372,8 +2372,10 @@ int mapset_free(MapSet *ms)
     if (ms->dmap_worker_started) {
         ms->dmap_quit = 1;
         /* 等所有 worker 退出（不是第一个）——双 worker 场景下，第一个退出后
-         * 第二个可能还在 memfile_finish 里 __atomic_add_fetch，提前释放会 UAF + 泄漏。 */
-        for (int i = 0; i < 4000 && ms->dmap_stopped < MS_WORKER_CAP; i++)
+         * 第二个可能还在 memfile_finish 里 __atomic_add_fetch，提前释放会 UAF + 泄漏。
+         * NM 解压无 abort 钩子，大省 tiles.bin/edgelist.bin zstd 解压可能 >20s，
+         * 给 120s 兜底。 */
+        for (int i = 0; i < 24000 && ms->dmap_stopped < MS_WORKER_CAP; i++)
             sk_sleep_ms(5);
         if (ms->dmap_stopped < MS_WORKER_CAP) return -1;
     }
