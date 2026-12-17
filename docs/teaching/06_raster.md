@@ -409,7 +409,18 @@ static inline void raster_line(Raster *rs, int x0, int y0, int x1, int y1, uint3
 - **下游 · 第 7 课（渲染管线）**：`paint_areas/roads/lines/contours` 与 `navdraw` 全部把 `Raster *rs` 当绘制目标，经 `paint_frame` 组织成每帧。
 - **下游 · 第 11 课（架构门禁）**：`raster_clip_line` 由 `tools/clip_equiv.c` 门禁（20 万随机线段比 `SDL_IntersectRectAndLine` 端点逐位相同）；`blend_ch` 由 `tools/blend_equiv.c` 门禁（36 组颜色 × 4096 像素 0 差异）。"与 SDL 软渲染逐像素等价"是硬要求，不是"看着差不多"。
 
-## 五、演示、练习与验收
+## 五、源码演进补记（2026-11-18 ~ 12-17）
+
+> 本课主线定稿于 2026-11-07。以下改动影响光栅/性能旋钮层，读当前源码时以 `src/render/` 为准。
+
+- **交互期降质渲染（11-27，`bb6fb06`）**：用户拖动时临时降质（关面要素 LOD 细点、路名等级降一档），松手后恢复全质量——拖动帧率优先于静态帧质量。`paint_frame` 经 `App.interacting` 开关切换。
+- **tile 解码 LRU 缓存（11-27，`bb6fb06`）**：`.nm` disp tile 的 zstd 解压结果按 (c,r) LRU 缓存（`MapDispTile`，见第 3 课 §5 的 `dtiles` 字段），上限按字节计（默认 32MB/省，`SKEDADDLE_DTILE_CACHE_MB` 可覆盖）。平移一格不再重解几十 MB。
+- **顺序预读（11-27，`bb6fb06`）**：`set_view_prefetch` 按移动方向把前方相邻 tile 提前打开（与第 5 课的方向预取配套）。
+- **50/100/200km 细节分级（12-13，`0a367f3`）**：按视口跨度分三档——>200km 世界底图（省界轮廓/灰色底图，关铁路水系线）、50~200km 中等（主干路+面要素）、<50km 城区细节（支路+路名+POI）。`paint_frame` 按 km 跨度选档，回归基线重定（每档独立离屏审计像素断言）。
+- **低 zoom 交叉线修复（11-27，`ea93b68`）**：z<14 不画铁路/水系线，消除「低 zoom 灰色蓝色交叉线铺满全屏」的老问题。
+- **面要素 LOD 设为设置项（11-10）**：从编译期宏 `AREA_DOT_PX` 变成 `paint_set_area_dot_px()` / settings 的 `lod_area`（缺省 4，钳 2~12）。
+
+## 六、演示、练习与验收
 
 - **演示**：跑裁剪等价门禁，看 0 差异断言通过：
   `./build_rel/tools/clip_equiv`（逐字比对 `SDL_IntersectRectAndLine` 与 `raster_clip_line`）。
