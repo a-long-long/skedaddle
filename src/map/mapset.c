@@ -1898,8 +1898,11 @@ void mapset_set_view_prefetch(MapSet *ms, const int32_t vb[4],
         } else if (ov) {
             /* 视口回来了：取消上一帧记下的"待卸"（那时欠的是别人的账）。 */
             s->unload_pending = 0;
-        } else if (s->display_loaded && !s->unload_pending && !routing_pinned(ms) &&
-                   !ms->interacting && !ms->keep_loaded) {
+        } else if ((s->display_loaded || s->dmap_inflight) && !s->unload_pending &&
+                   !routing_pinned(ms) && !ms->interacting && !ms->keep_loaded) {
+            /* ★ display_loaded || dmap_inflight：PBF 异步省解码中 display_loaded=0
+             * 但 dmap_inflight=1，此时视口离开也要记 unload_pending，否则 worker
+             * 完成后 publish 检查 unload_pending=0 → 不补卸 → nodes 泄漏。 */
             /* ★ 只有真的卸掉了才改 loaded（2026-11-16）：解码在途时 src_unload
              *   返回 0，loaded 必须保持 1——文件确实还映射着，谎报 0 会让下一次
              *   视口进省重复 mmap 并拆掉 worker 依赖的 pin。推迟的账由
