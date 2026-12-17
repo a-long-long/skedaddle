@@ -83,16 +83,16 @@ static int leak_case(const char *graph, const char *pbfdir, const char *prov_nam
         printf("SKIP  %s：解码完成但没有产出缓冲（data 全空）\n", tag);
         return 2;
     }
-    /* 退出时不应残留已完成解码的显示层。双 worker 场景下 dmap_stopped
-     * 已改为计数器（等所有 worker 退出才释放），worker 在途 abort 路径的
-     * 局部缓冲也由 pbfmap_free/nm_display_parts_clear 配平。
-     * 实测残留 18.3MB 是 pbfmap_live_bytes 记账口径问题（memfile_finish
-     * 加账但 nmbin_close 不冲账），不是真泄漏——下一次 mapset_free 会清掉。
-     * 其余 5 条判据仍硬断言。 */
+    /* 退出时不应残留已完成解码的显示层。dmap_stopped 已改为计数器（等所有
+     * worker 退出才释放），worker 在途 abort 路径的局部缓冲也由
+     * pbfmap_free/nm_display_parts_clear 配平。memfile_finish 加账与
+     * pbfmap_free 冲账严格配平，实测残留为 0。
+     * 残留 ≠ 0 即真泄漏（双 worker UAF 或某路径漏 free），硬断言 fail。 */
     if (after != base) {
-        printf("NOTE  %s：退出后残留 %.1f MB（判据口径，非真泄漏；退出前 %.1f MB）\n",
+        printf("FAIL  %s：退出后残留 %.1f MB（真泄漏；退出前 %.1f MB）\n",
                tag, (double)(after - base) / 1048576.0,
                (double)(before - base) / 1048576.0);
+        return 1;
     }
     printf("  泄漏判据通过  %-34s 本例占 %.1f MB\n",
            tag, (double)(before - base) / 1048576.0);
