@@ -2145,6 +2145,7 @@ static int mapset_publish_display(MapSet *ms)
         memset(&ms->job_nm[q], 0, sizeof(MapSrc));
         sk_mutex_unlock(ms->dmap_mtx);
 
+    /* p 已在取槽时校验，此处仅为防御性守卫 */
     if (p < 0 || p >= ms->n) {
         if (kind == DMAP_JOB_NM) nm_display_parts_clear(&nm);
         return 1;
@@ -2309,30 +2310,39 @@ static void dmap_worker(void *arg)
                 break;
             }
         }
+        /* 锁内拷贝 worker 需要的省份身份字段；
+         * 锁外只读这些局部值，避免主线程 src_close 释放 s->nm 后 UAF */
         int have = (slot >= 0);
+        void *nm_handle = NULL;
+        char  prov_name[128] = {0};
+        NMBinFile *nodes_ref = NULL;
+        NMBinFile *osm_ids_ref = NULL;
+        if (have && p < ms->n) {
+            MapSrc *s = &ms->srcs[p];
+            nm_handle = s->nm;
+            snprintf(prov_name, sizeof(prov_name), "%s", s->name);
+            nodes_ref = &s->nodes;
+            osm_ids_ref = &s->osm_ids;
+        }
         sk_mutex_unlock(ms->dmap_mtx);
         if (!have) continue;
 
         int    ok = 0;
         PbfMap m; memset(&m, 0, sizeof(m));
         MapSrc nm; memset(&nm, 0, sizeof(nm));
-        if (kind == DMAP_JOB_NM && p < ms->n) {
-            MapSrc *s = &ms->srcs[p];
-            if (s->nm) {
-                nm.nm = s->nm;
-                snprintf(nm.name, sizeof(nm.name), "%s", s->name);
-                ok = (src_load_display_nm(&nm) == 0);
-                if (!ok) nm_display_parts_clear(&nm);
-            }
-        } else if (kind == DMAP_JOB_PBF && p < ms->n && ms->srcs[p].display_loaded) {
-            MapSrc *s = &ms->srcs[p];
+        if (kind == DMAP_JOB_NM && nm_handle) {
+            nm.nm = nm_handle;
+            snprintf(nm.name, sizeof(nm.name), "%s", prov_name);
+            ok = (src_load_display_nm(&nm) == 0);
+            if (!ok) nm_display_parts_clear(&nm);
+        } else if (kind == DMAP_JOB_PBF && nodes_ref && osm_ids_ref) {
             char pbf[4096], sk_[512];
-            int k = snprintf(sk_, sizeof(sk_), "%s.osm.pbf", s->name);
+            int k = snprintf(sk_, sizeof(sk_), "%s.osm.pbf", prov_name);
             if (k > 0 && (size_t)k < sizeof(sk_) &&
                 sk_path_join(pbf, sizeof(pbf), ms->pbf_dir, sk_) == 0 &&
                 sk_file_exists(pbf)) {
                 DmapCbCtx cbctx = { ms, p };
-                ok = (pbfmap_decode_ex(pbf, &s->nodes, &s->osm_ids, &m, dmap_progress_cb,
+                ok = (pbfmap_decode_ex(pbf, nodes_ref, osm_ids_ref, &m, dmap_progress_cb,
                                        &cbctx, dmap_abort_check, ms) == 0);
             }
         }
