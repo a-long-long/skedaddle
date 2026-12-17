@@ -1585,9 +1585,107 @@ int sk_tts_speak(const char *text)
 
 > **Android 例外（详见第 17 课）**：上面 `sk_tts_speak` 开头的 `#ifdef __ANDROID__` 分支让 Android 上**只走 DRYRUN 写盘、不起后台朗读线程**（SELinux 限制 fork/exec，且系统无 espeak）；`plat.c` 的 `sk_tts_available()` 在 `__ANDROID__` 下也直接返回 0。真实发声留待接 Android `TextToSpeech`，但 `SKEDADDLE_TTS_DRYRUN` 仍能验证 `voice_wire → say_dup → sk_tts_speak` 这条唯一接线是通的。
 
+### 3.7 外部定位源：蓝牙 SPP 为什么走虚拟 COM 口（`nmea_source.h:27-34` / `gps_auto_detector.h:23`）
+
+> 导航层除了「出声」，还有「入定位」这一侧。OsmAnd 的 AIS 插件用 TCP/UDP/串口收
+> NMEA-0183 流当位置源，本项目在 Qt 前端照搬了这套思路（`src/ui_qt/nmea_source.{h,cpp}`），
+> 其中**蓝牙 GPS**的接入方式藏着一个典型的平台取舍。
+
+**问题：蓝牙 GPS 怎么连？**
+
+市面上的蓝牙 GPS 模块（Qstarz / Holux / 一路航）走的是经典蓝牙 **SPP**
+（Serial Port Profile，RFCOMM 串口仿真）。理论上有两条路：
+
+| 路径 | 做法 | 本项目取舍 |
+|---|---|---|
+| **A. QtBluetooth 直连** | 程序自己做 SDP 服务发现、找 `0x1101` SPP UUID、开 RFCOMM socket、收流 | ❌ 不采用 |
+| **B. 配对后虚拟 COM 口** | 用户在 **Windows 系统蓝牙设置**里配对一次 → OS 自动建 `COMx` 虚拟口 → 程序当普通串口读 | ✅ 采用 |
+
+[nmea_source.h:32-33](file:///e:/skedaddle/src/ui_qt/nmea_source.h#L32-L33) 的注释把理由写死了：
+
+> **★ 不引入 QtBluetooth 直连：Windows 上 QtBluetooth SPP/SDP 不稳**
+
+具体不稳在哪（实测踩过的坑）：
+
+1. **SDP 服务发现依赖蓝牙驱动栈**：Windows 自带的 Microsoft 蓝牙栈对 SPP UUID
+   `0x1101` 的枚举时好时坏，换成 Intel / Realtek 原厂驱动行为又不同；QtBluetooth
+   在 Windows 上的 `QBluetoothServiceDiscoveryAgent` 经常「扫得到设备、扫不到服务」。
+2. **配对状态不归程序管**：蓝牙 GPS 第一次连必须配对（输入 `0000` / `1234` PIN），
+   这个握手只能在系统蓝牙面板做；程序即便用 QtBluetooth 直连，也绕不过「先配对」
+   这一步——既然配对这步省不掉，那配对完 OS 已经建好了虚拟 COM 口，
+   再用 QtBluetooth 重开一条 RFCOMM 反而是**重复造轮子**。
+3. **串口路径零依赖**：`QSerialPort` 在 Windows 上走 `CreateFile("COM5")`，
+   不碰蓝牙栈、不碰 SDP、不碰 RFCOMM，任何配对成功的设备都能读，
+   行为与 USB GPS（`PROTO_SERIAL`）完全一致。
+
+**实现上 BT_SPP 和 SERIAL 只差一个默认波特率**（[nmea_source.cpp:89-96](file:///e:/skedaddle/src/ui_qt/nmea_source.cpp#L89-L96)）：
+
+```cpp
+} else {  /* SERIAL / BT_SPP：都走 QSerialPort；BT_SPP 仅默认波特率不同 */
+#ifdef HAVE_QT_SERIALPORT
+    m_serial = new QSerialPort(this);
+    m_serial->setPortName(device);
+    /* 蓝牙 GPS 默认 9600（多数模块出厂就是这个值）；普通串口 4800。
+     * 用户在配置框里可覆盖。 */
+    m_serial->setBaudRate((qint32)(baud > 0 ? baud :
+                                    (p == PROTO_BT_SPP ? 9600 : 4800)));
+```
+
+`PROTO_BT_SPP` 在 `enum Proto` 里只是个**标签**（[nmea_source.h:34](file:///e:/skedaddle/src/ui_qt/nmea_source.h#L34)）：
+
+```cpp
+enum Proto { PROTO_TCP, PROTO_UDP, PROTO_SERIAL, PROTO_BT_SPP };
+```
+
+它的作用只有两个：① 默认波特率取 9600 而非 4800；② 让配置对话框把「蓝牙 GPS」
+和「普通串口」分列两个 tab（设备枚举口径不同，见下）。**底层 `m_serial` 指针、
+`open()`、`readyRead` 信号完全复用 SERIAL 路径**——这正是「换壳不换核心」的体现：
+蓝牙对程序来说就是「一个波特率不同的串口」。
+
+**自动探测怎么知道哪个 COM 口是蓝牙？**
+
+[gps_auto_detector.cpp:44-57](file:///e:/skedaddle/src/ui_qt/gps_auto_detector.cpp#L44-L57)
+启动时枚举所有 `QSerialPortInfo::availablePorts()`，按 `description()` / `manufacturer()`
+里有没有 `Bluetooth` / `蓝牙` 关键字分两堆，**先探蓝牙、再探普通串口**
+（用户更可能拿蓝牙 GPS 做无人值守）：
+
+```cpp
+/* 先排蓝牙 SPP（用户更可能拿蓝牙 GPS 做无人值守），再排普通串口。 */
+QStringList bt, plain;
+const auto infos = QSerialPortInfo::availablePorts();
+for (const QSerialPortInfo &inf : infos) {
+    const QString desc = inf.description();
+    const QString manu = inf.manufacturer();
+    const bool isBt = desc.contains(QStringLiteral("Bluetooth"), Qt::CaseInsensitive)
+                   || desc.contains(QStringLiteral("蓝牙"))
+                   || manu.contains(QStringLiteral("Bluetooth"), Qt::CaseInsensitive);
+    const QString tag = inf.portName() + (isBt ? "\tbt" : "\tplain");
+    if (isBt) bt.append(tag); else plain.append(tag);
+}
+m_queue = bt + plain;
+```
+
+探测本身是**异步串行**的（[gps_auto_detector.h:14-21](file:///e:/skedaddle/src/ui_qt/gps_auto_detector.h#L14-L21)）：
+一次只开一个候选口、喂 1.2 秒数据给 `SkNmeaParser::feed`，吐不出一句有效
+GGA/RMC 就关掉试下一个——避免同时打开多个串口抢设备。60s 重探兜底最多 3 轮。
+
+**为什么不在 Android 上照搬这套？**
+
+Android 系统蓝牙栈是 BlueDroid/Broadcom，SPP 走 `BluetoothSocket` 的
+`UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")`，**没有**「配对后建
+`/dev/ttyXXX` 虚拟口」这回事——Android 上必须用 `BluetoothAdapter` 直连。
+所以第 17 课（Android JNI）的蓝牙接入是**另一条实现路径**，与本节的 Windows
+虚拟 COM 口不共用代码。这也是「平台抽象层」（第 15 课）存在的意义：
+C 核心只认「NMEA 字节流」，至于是 TCP / 串口 / RFCOMM 哪种壳，由前端各自承担。
+
+**一句话总结这个设计取舍**：蓝牙 SPP 在 Windows 上是「配对一次 → OS 接管 →
+程序读串口」，程序不引入 QtBluetooth 是因为**配对这步本来就只能在系统面板做**，
+既然 OS 已经把蓝牙包成了串口，再用 QtBluetooth 直连就是重复造轮子、且要踩
+驱动栈的坑。
+
 ## 四、与其他功能之间的联系
 
-- **上游（消费）**：第 9 课 `RouteResult`（`rr`）、`ManeuverList`（`man`，由 `maneuver_build` 生成）、`NavSim`（`sim`，由 `navsim_start`/`navsim_tick` 推进）。`nav_voice_frame` 从 `NavSim` 取剩余里程/速度/到达标志、`navsim_next_maneuver` 求当前指令下标与距离。
+- **上游（消费）**：第 9 课 `RouteResult`（`rr`）、`ManeuverList`（`man`，由 `maneuver_build` 生成）、`NavSim`（`sim`，由 `navsim_start`/`navsim_tick` 推进）。`nav_voice_frame` 从 `NavSim` 取剩余里程/速度/到达标志、`navsim_next_maneuver` 求当前指令下标与距离。**定位源侧**（§3.7）：`SkNmeaSource` 把 TCP/UDP/串口/蓝牙 SPP 的 NMEA 流解析成 `SkNmeaFix`，喂给 `App` 的定位字段——`NavSim` 的车速/位置就是从这里来的，蓝牙 SPP 与普通串口在 `NavSim` 看来毫无区别。
 - **下游 · 第 16 课**：`nav_voice_frame` 被 Qt 主循环的 `MapCanvas::tick()`→`app_nav_sim_tick`→（window.c 的 `app_nav_sim_tick`）调用；Qt 的 V 键 / 设置菜单把 `App.voice_on` 置位，即 `NavVoiceCtx.voice_on`。`NavSim` 的 `off_m`/`proj_m` 供 Qt 偏航重算 UI；`VoiceFrame`/`VoiceRouter` 纯逻辑被 `tools/voice_e2e.c` 复用做无头端到端验收。
 - **横切**：发声经由第 15 课 `plat.c` 的平台抽象层（`sk_tts_speak`/`sk_thread_spawn`/`sk_proc_*`），**不链 SDL**；语音判定与渲染（第 7 课 `navdraw`）完全解耦。
 - **唯一接线纪律**：`voice.c` 纯逻辑 + `plat.c` 发声，二者之间**只有** `voice_wire.c:nav_voice_frame` 这一份接线。自测 `tools/voice_e2e.c` 调的就是这一份——若把发声循环改坏，端到端判据必然变红。
