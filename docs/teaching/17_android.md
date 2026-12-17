@@ -330,6 +330,15 @@ ASSERT-FAIL  实收 5000 != 清单 7500 必须抛 IOException        rc=1
 - **下游 · 第 11 课门禁**：本工程未改 `src/`，regress 判据完全不受影响；这也解释了为什么
   Android 的验收要另立一套（APK 能否出、符号是否齐、JNI 契约是否对），见下方演示。
 
+## 源码演进补记（2026-11-18 ~ 12-17）
+
+> 本课主线定稿于 2026-11-07。以下改动影响 Android 段，读当前源码时以 `android/` 为准。
+
+- **下载原子提交（11-16，`968861c`）**：`Downloader.java` 的 `AtomicCommit` 原子提交与实收字节数校验——下载半截断不污染已安装地图。落点：本课 §3.x 下载路径。
+- **APK sha256 白名单（11-15）**：`Manifests.java` 清单 id 白名单与 `UpdateChecker.java` 的 APK sha256 校验——防止中间人替换 APK。落点：第 11 课（验收口径）。
+- **蓝牙 SPP 不走虚拟 COM 口（11-25 ~ 11-27）**：Android 系统蓝牙栈是 BlueDroid/Broadcom，SPP 走 `BluetoothSocket` 的 `UUID.fromString("00001101-0000-1000-8000-00805F9B34FB")`，**没有**「配对后建 `/dev/ttyXXX` 虚拟口」这回事——Android 上必须用 `BluetoothAdapter` 直连。这与 Windows 虚拟 COM 口路径（第 10 课 §3.7）不共用代码，是平台抽象层（第 15 课）存在的意义：C 核心只认「NMEA 字节流」，至于是 TCP/串口/RFCOMM 哪种壳，由前端各自承担。
+- **Piper TTS 仍走 DRYRUN（11-24 ~ 12-15）**：Android 上 `sk_tts_speak` 仍只走 DRYRUN 写盘、不起后台朗读线程（SELinux 限制 fork/exec，系统无 espeak/Piper）。真实发声留待接 Android `TextToSpeech`。落点：第 10 课、第 15 课。
+
 ## 演示、练习与验收
 
 - **演示**（需 ARM64 Linux 构建机，命令见 `docs/android.md` §5.1）：

@@ -1373,7 +1373,15 @@ const char *sk_android_files_dir(void)
 - **链接纪律**：`plat.c` 的线程用 pthread 实现，故 `-pthread` 由 `skedaddle_plat` 库统一承载（`CMakeLists.txt` 相关目标）。漏挂会在链接 `skedaddle_tts_selftest` 时报 `pthread_create` 未定义。
 - **与 L11 架构门禁**：业务代码零 `#ifdef _WIN32` 是跨平台门禁的验收点之一（`cross-platform-portability-audit` 思路）。
 
-## 五、演示、练习与验收
+## 五、源码演进补记（2026-11-18 ~ 12-17）
+
+> 本课主线定稿于 2026-11-07。以下改动影响平台抽象层，读当前源码时以 `src/utils/plat.c` 为准。
+
+- **Piper TTS C++ 嵌入（11-24 ~ 12-15）**：`sk_tts_speak` 的后端从「fork espeak」扩展为「优先 Piper C++ 嵌入、回退 subprocess」。vendor 嵌入 `piper.cpp/hpp + json.hpp`（MIT），CMake 可选编译骨架（有依赖时编译，否则回退 subprocess）。ARM64 Piper TTS 部署脚本 `scripts/deploy_piper_arm64.sh`。落点：第 10 课（语音）、第 17 课（Android 仍走 DRYRUN）。
+- **GNSS 探测的 sk_* 接口（11-25 ~ 11-27）**：`gps_auto_detector` 用 `sk_now_ms` 作超时计时源、`sk_thread_spawn` 跑探测线程——不直接调 OS API，保持平台中立。蓝牙 SPP 在 Windows 上走虚拟 COM 口（见第 10 课 §3.7），Android 上走 `BluetoothSocket` 直连（见第 17 课）。
+- **.nm 按需 pread 的平台抽象（11-18 ~ 12-07）**：大 rev.bin 走 ZSTD_DStream 64KB chunk 流式解压，`sk_mmap_file` 整文件映射改按需 pread——常驻内存 360MB→230MB。落点：第 3 课 M3.1。
+
+## 六、演示、练习与验收
 
 - **演示**：运行 `./build_rel/skedaddle_plat_selftest`。它全接口自验收（路径、文件映射、互斥/条件变量、线程、时间、字体链、TTS dryrun 等），正反双向断言契约。
 - **练习**：在 `plat.c` 里加一个 `sk_sleep_ms`（已存在，可仿写 `sk_now_us` 之类的新工具），并在一个 selftest 里调用它——全程不碰任何业务 `.c`。验证 `-pthread` 只在 `skedaddle_plat` 挂一次：故意在别的库漏掉，看链接 `skedaddle_tts_selftest` 报 `pthread_create` 未定义。
