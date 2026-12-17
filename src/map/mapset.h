@@ -185,6 +185,7 @@ typedef struct {
     int       job_done_prov[MS_WORKER_CAP]; /* 待发布结果属于哪个省 */
     int       job_ok[MS_WORKER_CAP];        /* 1 成功 / 0 失败 */
     int       job_kind[MS_WORKER_CAP];      /* 0=空闲 1=PBF 2=.nm 显示层 */
+    int       job_active[MS_WORKER_CAP];    /* worker 已认领正在解码（防双 worker 抢同一槽） */
     PbfMap    job_result[MS_WORKER_CAP];     /* PBF 解码产物 */
     MapSrc    job_nm[MS_WORKER_CAP];         /* .nm 显示层产物 */
     /* .nm 显示层异步化（2026-12-11）：首次交互（滚轮/缩放）后置 1。

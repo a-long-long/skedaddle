@@ -2297,11 +2297,12 @@ static void dmap_worker(void *arg)
         sk_sleep_ms(4);
         sk_mutex_lock(ms->dmap_mtx);
         if (ms->dmap_quit) { sk_mutex_unlock(ms->dmap_mtx); break; }
-        /* 找一个有任务且未完成的槽位 */
+        /* 找一个有任务、未完成、且未被其他 worker 认领的槽位 */
         int slot = -1, p = -1, kind = 0;
         for (int q = 0; q < MS_WORKER_CAP; q++) {
-            if (ms->job_prov[q] >= 0 && !ms->job_done[q]) {
+            if (ms->job_prov[q] >= 0 && !ms->job_done[q] && !ms->job_active[q]) {
                 slot = q; p = ms->job_prov[q]; kind = ms->job_kind[q];
+                ms->job_active[q] = 1;   /* 认领槽位，防止另一 worker 重复解码 */
                 break;
             }
         }
@@ -2338,6 +2339,7 @@ static void dmap_worker(void *arg)
             pbfmap_free(&m);
             if (kind == DMAP_JOB_NM) nm_display_parts_clear(&nm);
             ms->job_prov[slot] = -1;
+            ms->job_active[slot] = 0;
             sk_mutex_unlock(ms->dmap_mtx);
             break;
         }
@@ -2348,6 +2350,7 @@ static void dmap_worker(void *arg)
         ms->job_done[slot]      = 1;
         ms->job_done_prov[slot] = p;
         ms->job_prov[slot]      = -1;
+        ms->job_active[slot]    = 0;
         sk_mutex_unlock(ms->dmap_mtx);
     }
     /* 双 worker：每个 worker 退出时计数 +1，mapset_free 等计数 == MS_WORKER_CAP */

@@ -774,7 +774,15 @@ static void nav_worker(void *ud)
         sk_mutex_unlock(a->nav_mu);
 
         NavResult *res = calloc(1, sizeof(NavResult));
-        if (!res) { fprintf(stderr, "导航: 内存不足\n"); break; }
+        if (!res) {
+            fprintf(stderr, "导航: 内存不足\n");
+            /* OOM 时必须复位 nav_busy，否则算路永久锁死（worker 已退出但标志仍为 1） */
+            sk_mutex_lock(a->nav_mu);
+            a->nav_busy = 0;
+            a->nav_pending = 0;
+            sk_mutex_unlock(a->nav_mu);
+            break;
+        }
 
         if (nav_router_configure(a, &rq) != 0) {
             res->err = -4;                /* Router 建不起来（图集空/内存不足） */
