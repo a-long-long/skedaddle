@@ -943,7 +943,16 @@ area_lod_tier() {             # area_lod_tier <名字> <zoom> <dotted_lo> <dotte
 - **L11 架构门禁**：守护前面所有课——`check_layers.sh` 把纯 DAG 锁死，`skedaddle_core_no_sdl` 把“L16 不链 SDL”锁死，`regress.sh` 把 L6/L7/L9/L10/L16 的几十个用例串成回归门禁。
 - **纯 DAG 总结**：`utils ← pbf ← map ← route ← render ← ui ← ui_qt`。`map` 只许依赖 `pbf,utils`；`route` 只许依赖 `map,utils`；`render` 纯光栅、零 ui 依赖；`ui` 依赖 `render` 但绝不被 `render/map/route` 反向依赖；`ui_qt` 只依赖 `map,render,settings,ui,utils`。任何反向依赖会被链接器（第一道）与 `check_layers.sh`（第二道）同时抓出。
 
-## 五、演示、练习与验收
+## 五、源码演进补记（2026-11-18 ~ 12-17）
+
+> 本课主线定稿于 2026-11-07。以下改动影响端到端流水线，读当前源码时以 `scripts/sync_maps.sh` 与 `tools/nm_pack.c` 为准。
+
+- **端到端产出从多省目录变为 .nm 单文件（11-18 ~ 12-07）**：`sync_maps.sh` 的最终产物从 `products/graph/<省名>/`（8 个 bin 文件目录）变为 `products/maps/<省名>.nm` 单文件。运行期 `mapset_load` 直接读 `.nm`，目录模式作 fallback。本课「演示」第 1 步的 `manifest.txt` 路径已过时，当前应跑 `tools/nm_pack` 打包。落点：第 3 课 M3.1、第 4 课。
+- **workbench 生产工作台（11-24）**：端到端流水线从 `scripts/sync_maps.sh` 批量脚本升级为独立 `skedaddle_workbench` Qt 应用——五 Tab（下载 / PBF转NMBin / 等高线 / 地形栅格 / 打包成.nm），Tab ③ 升级为三步流水线（SRTM下载→等高线→地形栅格 全自动串联）。`skedaddle` 本体改为提示打开 workbench。本课「演示」的手工命令流现在有了 GUI 版。落点：第 16 课。
+- **导航 OOM 路径锁死（12-17，`0446470`）**：端到端算路请求内存不足时未释放锁，worker 永远等不到——这是本课「从 PBF 到屏幕路线」端到端演示曾踩到的坑。修法：OOM 路径显式释放锁。落点：第 9 课。
+- **双 worker 并行解码（12-13 ~ 12-17）**：`.nm` disp tile 解码从单 worker 改双 worker（`job_active[]` 防抢槽、`dmap_stopped` 计数器、NM abort hook）。端到端演示中平移一格的帧率显著提升。落点：第 3 课 M3.2、第 7 课。
+
+## 六、演示、练习与验收
 
 - **端到端演示（从 PBF 到屏幕路线）**：
   1. 放一份 `beijing.osm.pbf` 到 `sources/`，跑 `./scripts/sync_maps.sh`，确认 `products/graph/beijing` 出现 `manifest.txt` 与各类 `.bin`；

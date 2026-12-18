@@ -2053,7 +2053,16 @@ echo "=== 结果: $pass 通过 / $fail 失败   日志与截图: $SHOTS"
 - **构建约束（双重防线）**：`CMakeLists.txt` 移除 `--start-group` 是本课硬前提——单趟链接器把“任何反向依赖”变成即时 `undefined reference`（第一道防线），与 `check_layers.sh`（第二道防线）形成双重防线。
 - **纯 DAG 总结**：`utils`/`pbf` 为叶子；`map` 只许依赖 `pbf,utils`；`route` 只许依赖 `map,utils`；`render` 纯光栅、零 ui 依赖；`ui` 依赖 `render` 但不许被 `render/map/route` 反向依赖；`ui_qt` 只依赖 `map,render,settings,ui,utils`。任何新引入的反向依赖都会同时被链接器与 `check_layers.sh` 抓出。
 
-## 五、演示、练习与验收
+## 五、源码演进补记（2026-11-18 ~ 12-17）
+
+> 本课主线定稿于 2026-11-07。以下改动影响门禁/判据层，读当前源码时以 `scripts/regress.sh` 与 `tools/dmap_selftest.c` 为准。
+
+- **dmap leak check 硬断言（12-17，`fcff294`）**：`tools/dmap_selftest.c` 的泄漏检查从「NOTE 级告警」升级为「hard assertion」——`pbfmap_live_bytes` 残余必须为 0，否则 FAIL。背景：12-13~12-16 双 worker 时序坑（`dmap_stopped` bool→counter、`job_active[]` 防抢槽、NM abort hook）修完后残余归零，NOTE 才有底气变硬断言。落点：本课「回归判据」一节。
+- **NM 解码超时 120s 兜底（12-17，`452d9f2`）**：`.nm` 单文件按需解压若卡在 zstd chunk，worker 120s 超时走 fallback（整文件退回首路径），不再让导航线程永久挂起。`nm_read.c` 的 `nm_abort_fn` 回调每 chunk 边界检查。落点：第 3 课 M3.1、第 9 课。
+- **回归基线重定（12-13，`0a367f3`）**：50/100/200km 细节分级渲染上线后，`regress.sh` 的像素审计基线按三档分别重定（每档独立离屏审计像素断言）。旧基线的「单档全质量」断言已不适用。落点：第 6 课、第 7 课。
+- **新增 selftest（11-11 / 11-26）**：`tools/mapview_selftest.c`（`MAPVIEW-OK`，车头朝上旋转投影）、`tools/datum_selftest.c` 扩到 15 个基准（`DATUM-OK`）。门禁网越收越密，本课「自检 → 门禁」的纪律在新工具上延续。
+
+## 六、演示、练习与验收
 
 - **演示**：
   - `./scripts/check_layers.sh`（故意在一个 `.c` 加 `#include "ui/window.h"` 到 `map` 模块，看它 FAIL 并指出行号）；
